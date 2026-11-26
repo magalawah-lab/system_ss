@@ -345,7 +345,7 @@ function ReportCardPDFContent() {
 
         {/* Footer with Next Term Dates */}
         <div className="report-footer">
-          <p><strong>Next Term:</strong>September 14, 2026 — December 4, 2026</p>
+          <p><strong>Next Term:</strong>February 01, 2027 — April 30, 2027</p>
         </div>
       </div>
 

@@ -10,8 +10,18 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [signedOutReason, setSignedOutReason] = useState("");
   const { login, isAuthenticated, isAdmin, isTeacher, isLoading } = useAuth();
   const router = useRouter();
+
+  // The session guard sends timed-out users here with ?reason=timeout. Read it from
+  // the URL directly so this page needs no Suspense boundary.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (new URLSearchParams(window.location.search).get("reason") === "timeout") {
+      setSignedOutReason("You were signed out after 15 minutes of inactivity. Please sign in again.");
+    }
+  }, []);
 
   useEffect(() => {
     if (isAuthenticated && !isLoading) {
@@ -238,6 +248,25 @@ export default function Login() {
             </div>
 
             <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+              {signedOutReason && (
+                <div style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: "12px",
+                  padding: "14px",
+                  background: "rgba(245, 158, 11, 0.1)",
+                  border: "1px solid rgba(245, 158, 11, 0.2)",
+                  borderRadius: "12px",
+                  color: "#fbbf24",
+                  fontSize: "14px"
+                }}>
+                  <svg style={{ width: "18px", height: "18px", flexShrink: 0, marginTop: "1px" }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  {signedOutReason}
+                </div>
+              )}
+
               {error && (
                 <div style={{
                   display: "flex",

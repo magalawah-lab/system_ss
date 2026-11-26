@@ -2,13 +2,31 @@
 
 import React, { useEffect, useState, useMemo } from "react";
 import Link from "next/link";
-import { useSchoolData, AssessmentReport, SubjectAuditReport, Assessment, Student } from "../../context/SchoolDataContext";
+import { useSchoolData, AssessmentReport, SubjectAuditReport, Assessment, Student, SubjectEntry } from "../../context/SchoolDataContext";
+import { getSubjectPapers } from "../../context/alevelConfig";
+import { calculatePaperGrade } from "../../utils/alevelGrades";
 import IconTrash from "../../components/IconTrash";
 import AcademicYearSelector from "../../components/AcademicYearSelector";
 
 // Define types for the component
 interface AssessmentWithScores extends Assessment {
   scores: Record<string, number | null>;
+}
+
+// A report-card column. O-Level keeps one column per assessment; A-Level expands
+// each subject into one column per paper so every paper mark is visible.
+interface ReportColumn {
+  key: string;
+  label: string;
+  subject: SubjectEntry;
+  paper: string | null;
+}
+
+// One recorded mark, plus the assessment it came from (for the year/term columns).
+interface ColumnMark {
+  score: number;
+  max: number | undefined;
+  assessment: Assessment;
 }
 
 interface ScoreData {
@@ -147,6 +165,67 @@ export default function AssessmentsReports() {
     ? (currentClass?.assessments || [])
     : classAssessments;
 
+  const isALevel = currentClass?.level === 'A';
+
+  // A-Level report-card columns: one per paper of every subject in the stream.
+  // Subjects with no configured papers keep a single subject-level column.
+  const aLevelColumns = useMemo<ReportColumn[]>(() => {
+    if (!isALevel) return [];
+    const cols: ReportColumn[] = [];
+    (currentStream?.subjects ?? []).forEach((subEntry: SubjectEntry) => {
+      const papers = getSubjectPapers(subEntry.name, subEntry.papers);
+      if (papers.length > 0) {
+        papers.forEach((paper) => {
+          cols.push({
+            key: `${subEntry.name}::${paper}`,
+            label: `${subEntry.name} ${paper}`,
+            subject: subEntry,
+            paper,
+          });
+        });
+      } else {
+        cols.push({ key: subEntry.name, label: subEntry.name, subject: subEntry, paper: null });
+      }
+    });
+    return cols;
+  }, [isALevel, currentStream]);
+
+  // Read one column's mark for a student, from the first assessment that holds it.
+  const getColumnValue = (studentId: string, col: ReportColumn): ColumnMark | null => {
+    for (const a of streamAssessments) {
+      const maxScore = (a as any).maxScore as number | undefined;
+      if (col.paper) {
+        const paperScore = (a as any).paperScores?.[col.subject.name]?.[col.paper]?.[studentId];
+        if (typeof paperScore === 'number') return { score: paperScore, max: maxScore, assessment: a };
+        continue;
+      }
+      const subjectScore = (a as any).subjectScores?.[col.subject.name]?.[studentId];
+      if (typeof subjectScore === 'number') return { score: subjectScore, max: maxScore, assessment: a };
+      const generalScore = (a as any).scores?.[studentId];
+      if (typeof generalScore === 'number') return { score: generalScore, max: maxScore, assessment: a };
+    }
+    return null;
+  };
+
+  const markPercent = (mark: ColumnMark | null): number | null =>
+    mark === null ? null : (mark.max ? (mark.score / mark.max) * 100 : mark.score);
+
+  // Percentage marks recorded for a student. A-Level reads every paper mark,
+  // O-Level reads the per-assessment score.
+  const getStudentPercents = (studentId: string): number[] => {
+    if (isALevel) {
+      return aLevelColumns
+        .map((col) => markPercent(getColumnValue(studentId, col)))
+        .filter((pct): pct is number => typeof pct === 'number');
+    }
+    return streamAssessments
+      .map((a: any) => {
+        const sc = a.scores?.[studentId];
+        return sc === null || sc === undefined ? null : (a.maxScore ? (sc / a.maxScore) * 100 : sc);
+      })
+      .filter((pct: number | null): pct is number => typeof pct === 'number');
+  };
+
   const [modal, setModal] = useState<ModalData | null>(null);
   const [selectedPrintAssessmentId, setSelectedPrintAssessmentId] = useState<string>('');
 
@@ -159,12 +238,14 @@ export default function AssessmentsReports() {
     return 'F';
   }
 
+  // A-Level marks are graded on the UNEB paper scale (D1 … F9).
+  function gradeOfPercent(p: number | null): string {
+    if (p === null) return '—';
+    return isALevel ? calculatePaperGrade(p) : gradeFromPercent(p);
+  }
+
   const studentAverages: StudentScore[] = (currentStream?.students ?? []).map((stu: Student) => {
-    const scores = streamAssessments.map((a: any) => {
-      const sc = a.scores?.[stu.id];
-      return sc === null || sc === undefined ? null : (a.maxScore ? (sc / a.maxScore) * 100 : sc);
-    });
-    const valid = scores.filter((p: number | null): p is number => typeof p === 'number');
+    const valid = getStudentPercents(stu.id);
     return { 
       id: stu.id, 
       avg: valid.length ? valid.reduce((s: number, v: number) => s + v, 0) / valid.length : null 
@@ -220,43 +301,63 @@ export default function AssessmentsReports() {
   function exportStudentReportCSV(student: Student): void {
     if (!currentClass) return;
     const rows: string[] = [];
-    rows.push(['StudentID','Name','Assessment','Score','Max','Percent','Year','Term'].join(','));
-    for (const a of streamAssessments) {
-      const sc = a.scores?.[student.id];
-      const pct = sc === null || sc === undefined ? '' : (a.maxScore ? ((sc / a.maxScore) * 100).toFixed(1) : String(sc));
-      let yearName = 'Unassigned';
-      let termName = 'Unassigned';
-      
-      if (a.academicYearId && Array.isArray(academicYears)) {
-        const foundYear = academicYears.find((y: any) => y.id === a.academicYearId);
-        if (foundYear) {
-          yearName = foundYear.name || 'Unassigned';
-          if (a.termId && foundYear.terms && Array.isArray(foundYear.terms)) {
-            const foundTerm = foundYear.terms.find((t: any) => t.id === a.termId);
-            if (foundTerm) termName = foundTerm.name || 'Unassigned';
+    const escapeRow = (rowData: (string | number)[]): string =>
+      rowData
+        .map((value: string | number): string => {
+          const strValue = String(value);
+          return strValue.includes(',') ? `"${strValue.replace(/"/g, '""')}"` : strValue;
+        })
+        .join(',');
+
+    if (isALevel) {
+      // One row per subject paper, so every recorded paper mark is exported.
+      rows.push(['StudentID','Name','Subject','Paper','Score','Max','Percent','Year','Term'].join(','));
+      aLevelColumns.forEach((col) => {
+        const mark = getColumnValue(student.id, col);
+        const pct = markPercent(mark);
+        const { yearName, termName } = mark ? getAssessmentYearTerm(mark.assessment) : { yearName: 'Unassigned', termName: 'Unassigned' };
+        rows.push(escapeRow([
+          student.studentID,
+          `${student.firstName} ${student.secondName}`.trim(),
+          col.subject.name,
+          col.paper ?? '',
+          mark ? mark.score : '',
+          mark?.max ?? '',
+          pct === null ? '' : `${pct.toFixed(1)}%`,
+          yearName,
+          termName,
+        ]));
+      });
+    } else {
+      rows.push(['StudentID','Name','Assessment','Score','Max','Percent','Year','Term'].join(','));
+      for (const a of streamAssessments) {
+        const sc = a.scores?.[student.id];
+        const pct = sc === null || sc === undefined ? '' : (a.maxScore ? ((sc / a.maxScore) * 100).toFixed(1) : String(sc));
+        let yearName = 'Unassigned';
+        let termName = 'Unassigned';
+
+        if (a.academicYearId && Array.isArray(academicYears)) {
+          const foundYear = academicYears.find((y: any) => y.id === a.academicYearId);
+          if (foundYear) {
+            yearName = foundYear.name || 'Unassigned';
+            if (a.termId && foundYear.terms && Array.isArray(foundYear.terms)) {
+              const foundTerm = foundYear.terms.find((t: any) => t.id === a.termId);
+              if (foundTerm) termName = foundTerm.name || 'Unassigned';
+            }
           }
         }
+
+        rows.push(escapeRow([
+          student.studentID,
+          `${student.firstName} ${student.secondName}`.trim(),
+          a.name,
+          sc ?? '',
+          a.maxScore ?? '',
+          pct ? `${pct}%` : '',
+          yearName,
+          termName
+        ]));
       }
-      
-      // Build row with proper type handling
-      const rowData: (string | number)[] = [
-        student.studentID,
-        `${student.firstName} ${student.secondName}`.trim(),
-        a.name,
-        sc ?? '',
-        a.maxScore ?? '',
-        pct ? `${pct}%` : '',
-        yearName,
-        termName
-      ];
-      
-      // Convert all values to strings and escape if needed
-      const escapedRow = rowData.map((value: string | number): string => {
-        const strValue = String(value);
-        return strValue.includes(',') ? `"${strValue.replace(/"/g, '""')}"` : strValue;
-      });
-      
-      rows.push(escapedRow.join(','));
     }
 
     const csv = rows.join('\n');
@@ -271,9 +372,17 @@ export default function AssessmentsReports() {
     URL.revokeObjectURL(url);
   }
 
-  // Count assessments with scores
-  const assessmentsWithScores = streamAssessments.filter((a: any) => 
-    Object.values(a.scores).some((s: any) => typeof s === 'number')
+  // Count assessments with any recorded mark (general, per-subject or per-paper).
+  const assessmentsWithScores = streamAssessments.filter((a: any) =>
+    Object.values(a.scores ?? {}).some((s: any) => typeof s === 'number') ||
+    Object.values(a.subjectScores ?? {}).some((byStudent: any) =>
+      Object.values(byStudent ?? {}).some((s: any) => typeof s === 'number')
+    ) ||
+    Object.values(a.paperScores ?? {}).some((byPaper: any) =>
+      Object.values(byPaper ?? {}).some((byStudent: any) =>
+        Object.values(byStudent ?? {}).some((s: any) => typeof s === 'number')
+      )
+    )
   ).length;
 
   const unassignedCount = unassignedAssessments.length;
@@ -605,9 +714,13 @@ export default function AssessmentsReports() {
                       <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>#</th>
                       <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>StudentID</th>
                       <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Name</th>
-                      {streamAssessments.map((a: any) => (
-                        <th key={a.id} style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>{a.name}</th>
-                      ))}
+                      {isALevel
+                        ? aLevelColumns.map((col: ReportColumn) => (
+                            <th key={col.key} title={col.label} style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' }}>{col.label}</th>
+                          ))
+                        : streamAssessments.map((a: any) => (
+                            <th key={a.id} style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>{a.name}</th>
+                          ))}
                       <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Average (%)</th>
                       <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Grade</th>
                       <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Rank</th>
@@ -620,10 +733,7 @@ export default function AssessmentsReports() {
                         score: a.scores?.[stu.id] ?? null, 
                         max: a.maxScore 
                       }));
-                      const percentValues = scores.map((s: { score: number | null; max: number | undefined }) => 
-                        s.score === null ? null : (s.max ? (s.score / s.max) * 100 : s.score)
-                      );
-                      const validPercents = percentValues.filter((p: number | null): p is number => typeof p === 'number');
+                      const validPercents = getStudentPercents(stu.id);
                       const avgPercent = validPercents.length 
                         ? (validPercents.reduce((s: number, v: number) => s + v, 0) / validPercents.length) 
                         : null;
@@ -633,16 +743,25 @@ export default function AssessmentsReports() {
                           <td style={{ padding: '0.5rem' }}>{i + 1}</td>
                           <td style={{ padding: '0.5rem' }}>{stu.studentID}</td>
                           <td style={{ padding: '0.5rem' }}>{stu.firstName} {stu.secondName}</td>
-                          {scores.map((s: { score: number | null; max: number | undefined }, idx: number) => (
-                            <td key={idx} style={{ padding: '0.5rem', textAlign: 'center' }}>
-                              {s.score === null ? '—' : `${s.score}${s.max ? `/${s.max}` : ''}`}
-                            </td>
-                          ))}
+                          {isALevel
+                            ? aLevelColumns.map((col: ReportColumn) => {
+                                const mark = getColumnValue(stu.id, col);
+                                return (
+                                  <td key={col.key} style={{ padding: '0.5rem', textAlign: 'center' }}>
+                                    {mark === null ? '—' : `${mark.score}${mark.max ? `/${mark.max}` : ''}`}
+                                  </td>
+                                );
+                              })
+                            : scores.map((s: { score: number | null; max: number | undefined }, idx: number) => (
+                                <td key={idx} style={{ padding: '0.5rem', textAlign: 'center' }}>
+                                  {s.score === null ? '—' : `${s.score}${s.max ? `/${s.max}` : ''}`}
+                                </td>
+                              ))}
                           <td style={{ padding: '0.5rem', textAlign: 'center', fontWeight: '600' }}>
                             {avgPercent === null ? '—' : `${avgPercent.toFixed(1)}%`}
                           </td>
                           <td style={{ padding: '0.5rem', textAlign: 'center' }}>
-                            {avgPercent === null ? '—' : gradeFromPercent(avgPercent)}
+                            {gradeOfPercent(avgPercent)}
                           </td>
                           <td style={{ padding: '0.5rem', textAlign: 'center' }}>
                             {ranks[stu.id] ?? (Object.keys(ranks).length ? (Object.keys(ranks).length + 1) : '—')}
@@ -682,7 +801,7 @@ export default function AssessmentsReports() {
                   <p style={{ fontSize: '0.9rem', color: '#6b7280' }}>
                     <strong>StudentID:</strong> {modal.student.studentID} &nbsp; | &nbsp; 
                     <strong>Average:</strong> {modal.avgPercent === null ? '—' : `${modal.avgPercent.toFixed(1)}%`} &nbsp; | &nbsp; 
-                    <strong>Grade:</strong> {modal.avgPercent === null ? '—' : gradeFromPercent(modal.avgPercent)} &nbsp; | &nbsp; 
+                    <strong>Grade:</strong> {gradeOfPercent(modal.avgPercent)} &nbsp; | &nbsp; 
                     <strong>Rank:</strong> {ranks[modal.student.id] ?? '—'} &nbsp; | &nbsp; 
                     <strong>Year:</strong> {currentYear?.name || 'N/A'} &nbsp; | &nbsp; 
                     <strong>Term:</strong> {currentTerm?.name || 'N/A'}
@@ -690,16 +809,47 @@ export default function AssessmentsReports() {
                   <table style={{ width: '100%', marginTop: 8, borderCollapse: 'collapse' }}>
                     <thead>
                       <tr style={{ background: '#f9fafb' }}>
-                        <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Assessment</th>
-                        <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Score</th>
-                        <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Max</th>
-                        <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Percent</th>
-                        <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Year</th>
-                        <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Term</th>
+                        {isALevel ? (
+                          <>
+                            <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Subject</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Paper</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Score</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Max</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Percent</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Grade</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Year</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Term</th>
+                          </>
+                        ) : (
+                          <>
+                            <th style={{ padding: '0.5rem', textAlign: 'left', borderBottom: '1px solid #e5e7eb' }}>Assessment</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Score</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Max</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Percent</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Year</th>
+                            <th style={{ padding: '0.5rem', textAlign: 'center', borderBottom: '1px solid #e5e7eb' }}>Term</th>
+                          </>
+                        )}
                       </tr>
                     </thead>
                     <tbody>
-                      {streamAssessments.map((a: any) => {
+                      {isALevel ? aLevelColumns.map((col: ReportColumn) => {
+                        const mark = getColumnValue(modal.student.id, col);
+                        const pct = markPercent(mark);
+                        const { yearName, termName } = mark ? getAssessmentYearTerm(mark.assessment) : { yearName: '—', termName: '—' };
+                        return (
+                          <tr key={col.key} style={{ borderBottom: '1px solid #e5e7eb' }}>
+                            <td style={{ padding: '0.5rem' }}>{col.subject.name}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{col.paper ?? '—'}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{mark ? mark.score : '—'}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{mark?.max ?? '—'}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{pct === null ? '—' : `${pct.toFixed(1)}%`}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{gradeOfPercent(pct)}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{yearName}</td>
+                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>{termName}</td>
+                          </tr>
+                        );
+                      }) : streamAssessments.map((a: any) => {
                         const sc = a.scores?.[modal.student.id];
                         const pct = sc === null || sc === undefined ? null : (a.maxScore ? (sc / a.maxScore) * 100 : sc);
                         const { yearName, termName } = getAssessmentYearTerm(a);

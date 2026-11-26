@@ -6,6 +6,7 @@ import { SupabaseAuthProvider } from './context/SupabaseAuthContext';
 import { SchoolDataProvider } from './context/SchoolDataContext';
 import { AcademicYearProvider } from './context/AcademicYearContext';
 import Navigation from './components/Navigation';
+import SessionTimeoutGuard from './components/SessionTimeoutGuard';
 import Link from 'next/link';
 import { useAuth } from './context/SupabaseAuthContext';
 import './globals.css';
@@ -68,6 +69,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en">
       <body>
         <SupabaseAuthProvider>
+          <SessionTimeoutGuard />
           <SchoolDataProvider>
             <AcademicYearProvider>
               <div style={{

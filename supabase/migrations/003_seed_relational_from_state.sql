@@ -639,14 +639,11 @@ begin
     raise exception 'Aborting: % admission number collision(s) survived de-duplication. Resolve them in the app before seeding.', collision_count;
   end if;
 
-  -- An earlier attempt may have written students under a different id. Those rows
-  -- would block the UNIQUE index on students.student_id.
-  select count(*) into collision_count
-  from public.students s
-  join t_student t on t.admission_final = s.student_id and t.rel_id <> s.id;
-  if collision_count > 0 then
-    raise exception 'Aborting: % student admission number(s) already exist in public.students under a different id. Report this before seeding.', collision_count;
-  end if;
+  -- The "an existing row already answers to this admission number" check is not
+  -- here. It runs after the hard deletes, in the writes section: the rows that
+  -- used to trip it were the very rows that same run deletes, so checking here
+  -- aborted every structural save on a table that was merely stale. See the
+  -- deletes block below.
 
   drop table if exists pg_temp.t_student_map;
   create temporary table t_student_map on commit drop as
@@ -870,30 +867,6 @@ begin
     set stream_id = excluded.stream_id, subject_id = excluded.subject_id,
         teacher_id = excluded.teacher_id, papers = excluded.papers;
 
-  insert into public.students (
-    id, stream_id, student_id, first_name, second_name, other_names, gender,
-    subjects, optional_subjects, blob_id
-  )
-  select
-    rel_id, stream_rel_id, admission_final, first_name, second_name, other_names, gender,
-    subjects, optional_subjects, nullif(blob_id, '')
-  from t_student
-  on conflict (id) do update
-    set stream_id = excluded.stream_id, student_id = excluded.student_id,
-        first_name = excluded.first_name, second_name = excluded.second_name,
-        other_names = excluded.other_names, gender = excluded.gender,
-        subjects = excluded.subjects, optional_subjects = excluded.optional_subjects,
-        blob_id = excluded.blob_id;
-
-  insert into public.assessments (id, class_id, name, date, max_score, academic_year_id, term_id, blob_id)
-  select rel_id, class_rel_id, name, assessment_date, max_score, academic_year_id, term_id,
-         nullif(blob_id, '')
-  from t_assessment
-  on conflict (id) do update
-    set class_id = excluded.class_id, name = excluded.name, date = excluded.date,
-        max_score = excluded.max_score, academic_year_id = excluded.academic_year_id,
-        term_id = excluded.term_id, blob_id = excluded.blob_id;
-
   -- ================================================================= deletes
   -- Hard delete. The blob is the source of truth, deletions included: a student
   -- or assessment removed in the app is removed here too, with its marks.
@@ -917,6 +890,20 @@ begin
   --
   -- This is the one irreversible statement in this file. /api/backup is the
   -- recovery path; take a fresh one before running.
+  --
+  -- It runs on BOTH paths: a deletion is structural even though its marks are
+  -- not, which is why a structure-only call removes those score rows too.
+  --
+  -- Position: after the parent upserts but BEFORE the students/assessments
+  -- upserts. A stale row still holding an admission number that a new blob
+  -- student now uses has to be gone before that student is written - otherwise
+  -- the insert meets a row still answering to the same number, and the unique
+  -- index on students.student_id in the live project rejects it (the unique one
+  -- in migrations/002 is on the superseded school_students table, so do not
+  -- take that as the only one). The admission-number check below then reads the
+  -- pruned table for the same reason: it must not count rows this run deletes.
+  -- Checking first and pruning afterwards is exactly what made every structural
+  -- save fail with "N student admission number(s) already exist ...".
   --
   -- Two aborts, because this is the only thing here that can destroy data the
   -- blob no longer has a copy of. Both mean "the blob lost a whole table", which
@@ -950,6 +937,48 @@ begin
   where a.blob_id is not null
     and not exists (select 1 from t_assessment t where coalesce(t.blob_id, '') = a.blob_id);
   get diagnostics v_deleted_assessments = row_count;
+
+  -- An admission number must answer to exactly one row. A duplicate does not
+  -- fail the students insert on its own - the check cannot know which unique
+  -- indexes the live project carries - so without this the clash would silently
+  -- leave two rows behind it. Abort instead of writing that.
+  --
+  -- Runs after the deletes on purpose. What is left here is a row no blob
+  -- student claims and the deletes could not touch (blob_id is null), or a row
+  -- this run does not update: a row this run does update is owned by a blob
+  -- student through blob_id and the upsert below rewrites its admission number,
+  -- so a number vacated by one student and taken by another is not a conflict.
+  select count(*) into collision_count
+  from public.students s
+  join t_student t on t.admission_final = s.student_id and t.rel_id <> s.id
+  where not exists (select 1 from t_student k where k.rel_id = s.id);
+  if collision_count > 0 then
+    raise exception 'Aborting: % admission number(s) are held by a public.students row this run cannot update (no blob_id, so the app no longer knows about it). Resolve them before seeding.', collision_count;
+  end if;
+
+  insert into public.students (
+    id, stream_id, student_id, first_name, second_name, other_names, gender,
+    subjects, optional_subjects, blob_id
+  )
+  select
+    rel_id, stream_rel_id, admission_final, first_name, second_name, other_names, gender,
+    subjects, optional_subjects, nullif(blob_id, '')
+  from t_student
+  on conflict (id) do update
+    set stream_id = excluded.stream_id, student_id = excluded.student_id,
+        first_name = excluded.first_name, second_name = excluded.second_name,
+        other_names = excluded.other_names, gender = excluded.gender,
+        subjects = excluded.subjects, optional_subjects = excluded.optional_subjects,
+        blob_id = excluded.blob_id;
+
+  insert into public.assessments (id, class_id, name, date, max_score, academic_year_id, term_id, blob_id)
+  select rel_id, class_rel_id, name, assessment_date, max_score, academic_year_id, term_id,
+         nullif(blob_id, '')
+  from t_assessment
+  on conflict (id) do update
+    set class_id = excluded.class_id, name = excluded.name, date = excluded.date,
+        max_score = excluded.max_score, academic_year_id = excluded.academic_year_id,
+        term_id = excluded.term_id, blob_id = excluded.blob_id;
 
   -- The mark is stored exactly as the blob has it. It used to be
   -- round(...)::integer here because public.scores.score was `integer`;
@@ -1188,6 +1217,18 @@ grant execute on function public.sync_relational_structure(text) to service_role
 
 -- ---------------------------------------------------------------------------
 -- STEP 2 - run it. Single statement, single transaction. Returns one JSON row.
+--
+-- DO NOT run this line as written any more. Since 006 (Release 2) the marks live
+-- in public.scores and are written ONLY there; the blob keeps a lagging copy,
+-- refreshed only when a client holding the overlay does a structural save. The
+-- default p_include_scores = true rewrites every mark row from that lagging copy,
+-- so marks entered after the last structural save would revert. Run
+--
+--   select public.seed_relational_from_state(false) as seed_report;
+--
+-- (structure only, no mark is read or written from the blob) unless you have
+-- deliberately decided the blob's marks are the newer ones - which, after 006,
+-- they are not.
 -- ---------------------------------------------------------------------------
 select public.seed_relational_from_state() as seed_report;
 
@@ -1256,11 +1297,14 @@ from (
 ) t
 order by ord;
 
--- STEP 4 - the invariants the relational schema now has to hold. Every count
--- below should be 0 EXCEPT the two stale_blob_* ones at the end: those report the
--- deletions the agreed policy leaves in place instead of repairing, so they are
--- expected to rise as soon as someone deletes a student or an assessment in the
--- app. They are drift to be aware of, not failures.
+-- STEP 4 - the invariants the relational schema now has to hold. EVERY count
+-- below must be 0, the two stale_blob_* ones at the end included: the seed's
+-- deletes now remove exactly the rows they count, so they are the check that the
+-- delete ran - not drift, and not expected to rise. (Until the deletes were
+-- reordered ahead of the admission check, this comment said the opposite. It was
+-- wrong then too: the seed has always deleted those rows.) pending_placeholders
+-- is the one count that is not 0, and should equal the number of blank admission
+-- numbers the seed replaced - read the seed report for the list.
 select
   (select count(*) from public.students where coalesce(student_id, '') = '') as blank_admission_numbers,
   (select count(*) from (select student_id from public.students group by student_id having count(*) > 1) d) as duplicate_admission_numbers,
@@ -1272,8 +1316,7 @@ select
      left join public.students st on st.id = s.student_id
     where a.id is null or st.id is null) as orphan_scores,
   -- Phase B1. duplicate_blob_student_ids must be 0: a duplicate makes the lookup
-  -- ambiguous. (The stale_blob_* counts below it are the deletion drift
-  -- described above, not failures.)
+  -- ambiguous. (The stale_blob_* counts below must be 0 as well - see above.)
   (select count(*) from (select blob_id from public.students where blob_id is not null group by blob_id having count(*) > 1) d) as duplicate_blob_student_ids,
   (select count(*) from public.students s
     where s.blob_id is not null
@@ -1285,7 +1328,7 @@ select
         cross join lateral jsonb_array_elements(public.blob_array(str->'students')) stu
         where ss.id = 'default' and stu->>'id' = s.blob_id
       )) as stale_blob_id_rows,
-  -- Same drift, for assessments. Only students and assessments carry a blob_id,
+  -- Same check, for assessments. Only students and assessments carry a blob_id,
   -- so classes / streams / terms deletions are neither deleted by the seed nor
   -- measurable here at all. Nothing on the mark read path reads those rows.
   (select count(*) from public.assessments a
@@ -1301,6 +1344,13 @@ select
 
 -- ---------------------------------------------------------------------------
 -- STEP 5 - one-shot verification. Run ONLY this statement.
+--
+-- Same warning as STEP 2: the `seed` CTE below calls the seed with
+-- p_include_scores = true, i.e. it rewrites public.scores from the blob's
+-- lagging marks. Change that call to public.seed_relational_from_state(false)
+-- before running this if you only mean to check the structure. Either way, read
+-- the `score_entries` parity line knowing the blob's marks are stale by design
+-- after 006 - a non-zero delta there is expected and is not a seed fault.
 --
 -- The editor shows just the result of the last statement in a run, which is why
 -- the report in STEP 2 and the parity in STEP 3 cannot be seen together. This

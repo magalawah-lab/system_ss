@@ -5,6 +5,7 @@ import Link from "next/link";
 import ProtectedRoute from "../../components/ProtectedRoute";
 import { useSchoolData, ClassItem, Student, Assessment, useIsClassTeacher } from "../../context/SchoolDataContext";
 import { useAuth } from "../../context/SupabaseAuthContext";
+import { getSubjectPapers } from "../../context/alevelConfig";
 import AcademicYearSelector from "../../components/AcademicYearSelector";
 
 export default function AssessmentsPage() {
@@ -14,6 +15,7 @@ export default function AssessmentsPage() {
     removeAssessmentFromClass, 
     setScoreForAssessment, 
     setSubjectScoreForAssessment, 
+    setPaperScoreForAssessment, 
     updateAssessmentInClass, 
     getAssessmentReportsForClass, 
     exportAssessmentsCSV, 
@@ -119,6 +121,7 @@ export default function AssessmentsPage() {
 
   const currentClass = classesForLevel[selectedClassIndex];
   const currentStream = currentClass?.streams.find((s: any) => s.name === selectedStreamName) ?? null;
+  const isALevel = currentClass?.level === 'A';
   
   // Filter assessments by current year and term
   const assessments: Assessment[] = useMemo(() => {
@@ -266,6 +269,25 @@ export default function AssessmentsPage() {
     });
     const globalIndex = classes.findIndex((c) => c.name === currentClass?.name && c.level === currentClass?.level);
     setSubjectScoreForAssessment(globalIndex, selectedAssessment.id, subjectName, studentId, parsed);
+  }
+
+  // A-Level marks are recorded per paper (P1, P2, …) rather than per subject.
+  function handleSetPaperScore(subjectName: string, paper: string, studentId: string, value: string) {
+    if (!selectedAssessment) return;
+    const parsed = value === "" ? null : Number(value);
+    const max = selectedAssessment?.maxScore;
+    const errorKey = `${subjectName}:${paper}:${studentId}`;
+    if (parsed !== null && (Number.isNaN(parsed) || parsed < 0 || (typeof max === 'number' && parsed > max))) {
+      setScoreErrors((prev) => ({ ...prev, [errorKey]: `Invalid score${typeof max === 'number' ? ` (0-${max})` : ''}` }));
+      return;
+    }
+    setScoreErrors((prev) => {
+      const next = { ...prev };
+      delete next[errorKey];
+      return next;
+    });
+    const globalIndex = classes.findIndex((c) => c.name === currentClass?.name && c.level === currentClass?.level);
+    setPaperScoreForAssessment(globalIndex, selectedAssessment.id, subjectName, paper, studentId, parsed);
   }
 
   return (
@@ -746,9 +768,18 @@ export default function AssessmentsPage() {
                     {(currentStream?.subjects ?? []).map((sub: any) => {
                       const subjectName = typeof sub === 'string' ? sub : sub?.name;
                       if (highlightSubjectName && subjectName !== highlightSubjectName) return null;
+                      const papers = getSubjectPapers(subjectName, typeof sub === 'string' ? undefined : sub?.papers);
+                      // A-Level subjects are marked per paper; other subjects keep one score per learner.
+                      const paperSubject = isALevel && papers.length > 0;
+                      const studentsInStream: Student[] = currentStream?.students ?? [];
                       const scoresForSubject = selectedAssessment?.subjectScores?.[subjectName] ?? {};
-                      const submittedCount = Object.values(scoresForSubject).filter((v) => typeof v === 'number').length;
-                      const missingCount = (currentStream?.students ?? []).length - submittedCount;
+                      const papersForSubject = (selectedAssessment?.paperScores?.[subjectName] ?? {}) as Record<string, Record<string, number | null>>;
+                      const submittedCount = paperSubject
+                        ? studentsInStream.filter((stu) =>
+                            papers.some((paper) => typeof papersForSubject[paper]?.[stu.id] === 'number')
+                          ).length
+                        : Object.values(scoresForSubject).filter((v) => typeof v === 'number').length;
+                      const missingCount = studentsInStream.length - submittedCount;
                       return (
                         <div key={subjectName} id={`subject-${subjectName.replace(/\s+/g, '-')}`} className={highlightSubjectName === subjectName ? 'highlight-subject' : ''} style={{ marginTop: 12 }}>
                           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -770,35 +801,61 @@ export default function AssessmentsPage() {
                                 <th>#</th>
                                 <th>StudentID</th>
                                 <th>Name</th>
-                                <th>Score</th>
+                                {paperSubject
+                                  ? papers.map((paper) => <th key={paper}>{paper}</th>)
+                                  : <th>Score</th>}
                                 <th></th>
                               </tr>
                             </thead>
                             <tbody>
-                              {(currentStream?.students ?? []).map((stu: Student, i: number) => (
-                                <tr key={`${subjectName}:${stu.id}`} className={scoreErrors[`${subjectName}:${stu.id}`] ? 'error-row' : ''}>
-                                  <td>{i + 1}</td>
-                                  <td>{stu.studentID}</td>
-                                  <td>{stu.firstName} {stu.secondName}</td>
-                                  <td>
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      max={selectedAssessment?.maxScore ?? undefined}
-                                      value={(scoresForSubject as Record<string, number | null>)[stu.id] ?? ''}
-                                      onChange={(e) => handleSetSubjectScore(subjectName, stu.id, e.target.value)}
-                                      disabled={!canEdit}
-                                      style={{ 
-                                        width: '80px', 
-                                        padding: '0.25rem', 
-                                        borderRadius: '4px', 
-                                        border: '1px solid #e5e7eb' 
-                                      }}
-                                    />
-                                  </td>
-                                  <td style={{ color: 'red', fontSize: 12 }}>{scoreErrors[`${subjectName}:${stu.id}`] ?? ''}</td>
-                                </tr>
-                              ))}
+                              {studentsInStream.map((stu: Student, i: number) => {
+                                const rowError = paperSubject
+                                  ? papers.map((paper) => scoreErrors[`${subjectName}:${paper}:${stu.id}`]).find(Boolean)
+                                  : scoreErrors[`${subjectName}:${stu.id}`];
+                                return (
+                                  <tr key={`${subjectName}:${stu.id}`} className={rowError ? 'error-row' : ''}>
+                                    <td>{i + 1}</td>
+                                    <td>{stu.studentID}</td>
+                                    <td>{stu.firstName} {stu.secondName}</td>
+                                    {paperSubject ? papers.map((paper) => (
+                                      <td key={paper}>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={selectedAssessment?.maxScore ?? undefined}
+                                          value={papersForSubject[paper]?.[stu.id] ?? ''}
+                                          onChange={(e) => handleSetPaperScore(subjectName, paper, stu.id, e.target.value)}
+                                          disabled={!canEdit}
+                                          style={{ 
+                                            width: '80px', 
+                                            padding: '0.25rem', 
+                                            borderRadius: '4px', 
+                                            border: '1px solid #e5e7eb' 
+                                          }}
+                                        />
+                                      </td>
+                                    )) : (
+                                      <td>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={selectedAssessment?.maxScore ?? undefined}
+                                          value={(scoresForSubject as Record<string, number | null>)[stu.id] ?? ''}
+                                          onChange={(e) => handleSetSubjectScore(subjectName, stu.id, e.target.value)}
+                                          disabled={!canEdit}
+                                          style={{ 
+                                            width: '80px', 
+                                            padding: '0.25rem', 
+                                            borderRadius: '4px', 
+                                            border: '1px solid #e5e7eb' 
+                                          }}
+                                        />
+                                      </td>
+                                    )}
+                                    <td style={{ color: 'red', fontSize: 12 }}>{rowError ?? ''}</td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>

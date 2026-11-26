@@ -3,6 +3,8 @@
 import React, { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useSchoolData } from "../../../context/SchoolDataContext";
+import { getSubjectPapers } from "../../../context/alevelConfig";
+import { calculateFinalPaperScore, calculatePaperGrade } from "../../../utils/alevelGrades";
 
 export default function PrintReportCardPage() {
   return (
@@ -81,21 +83,92 @@ function PrintReportCard() {
   };
 
   // Calculate averages
-  const validScores = assessments
-    .map((a) => {
-      const score = a.scores?.[student.id];
-      if (score === null || score === undefined) return null;
-      const pct = a.maxScore ? (score / a.maxScore) * 100 : score;
-      return { score, max: a.maxScore, pct };
-    })
-    .filter((s) => s !== null);
+  const isALevel = classInfo.level === 'A';
+
+  // One row per assessment at O-Level; at A-Level one row per subject paper, so
+  // every paper mark (including Subsidiary Computer) appears on the card.
+  const markRows = (() => {
+    if (!isALevel) {
+      return assessments.map((a: any) => {
+        const score = a.scores?.[student.id];
+        const pct = score === null || score === undefined
+          ? null
+          : (a.maxScore ? (score / a.maxScore) * 100 : score);
+        return {
+          key: a.id,
+          label: a.name,
+          score: score === null || score === undefined ? null : score,
+          max: a.maxScore ?? null,
+          pct,
+          grade: null as string | null,
+          ...getAssessmentYearTerm(a),
+        };
+      });
+    }
+
+    const rows: Array<{
+      key: string;
+      label: string;
+      score: number | null;
+      max: number | null;
+      pct: number | null;
+      grade: string | null;
+      year: string;
+      term: string;
+    }> = [];
+
+    (streamInfo.subjects ?? []).forEach((subEntry: any) => {
+      const subjectName = typeof subEntry === 'string' ? subEntry : subEntry.name;
+      const papers = getSubjectPapers(
+        subjectName,
+        typeof subEntry === 'string' ? undefined : subEntry.papers
+      );
+      // Subjects without configured papers keep a single subject-level row.
+      const slots: (string | null)[] = papers.length > 0 ? papers : [null];
+
+      slots.forEach((paper) => {
+        const recorded = assessments.find((a: any) => {
+          const value = paper
+            ? a.paperScores?.[subjectName]?.[paper]?.[student.id]
+            : a.subjectScores?.[subjectName]?.[student.id];
+          return typeof value === 'number';
+        });
+
+        const rawScore = paper
+          ? recorded?.paperScores?.[subjectName]?.[paper]?.[student.id]
+          : (recorded?.subjectScores?.[subjectName]?.[student.id] ?? recorded?.scores?.[student.id]);
+
+        const pct = calculateFinalPaperScore(
+          assessments.map((a: any) => ({
+            score: paper ? a.paperScores?.[subjectName]?.[paper]?.[student.id] : a.subjectScores?.[subjectName]?.[student.id],
+            maxScore: a.maxScore,
+          }))
+        );
+
+        rows.push({
+          key: `${subjectName}::${paper ?? 'subject'}`,
+          label: paper ? `${subjectName} — ${paper}` : subjectName,
+          score: typeof rawScore === 'number' ? rawScore : null,
+          max: recorded?.maxScore ?? null,
+          pct,
+          grade: pct === null ? null : calculatePaperGrade(pct),
+          ...(recorded ? getAssessmentYearTerm(recorded) : { year: '—', term: '—' }),
+        });
+      });
+    });
+
+    return rows;
+  })();
+
+  const validScores = markRows.filter((row) => row.pct !== null);
 
   const avgPercent = validScores.length 
-    ? validScores.reduce((sum, s) => sum + (s?.pct || 0), 0) / validScores.length 
+    ? validScores.reduce((sum, row) => sum + (row.pct || 0), 0) / validScores.length 
     : null;
 
   function gradeFromPercent(p: number | null) {
     if (p === null) return '—';
+    if (isALevel) return calculatePaperGrade(p);
     if (p >= 90) return 'A';
     if (p >= 80) return 'B';
     if (p >= 70) return 'C';
@@ -150,56 +223,61 @@ function PrintReportCard() {
         }}>
           <thead>
             <tr style={{ background: '#f3f4f6' }}>
-              <th style={{ padding: '0.75rem', textAlign: 'left', border: '1px solid #d1d5db' }}>Assessment</th>
+              <th style={{ padding: '0.75rem', textAlign: 'left', border: '1px solid #d1d5db' }}>{isALevel ? 'Subject / Paper' : 'Assessment'}</th>
               <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Score</th>
               <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Max</th>
               <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Percent</th>
+              {isALevel && (
+                <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Grade</th>
+              )}
               <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Year</th>
               <th style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>Term</th>
             </tr>
           </thead>
           <tbody>
-            {assessments.map((a) => {
-              const score = a.scores?.[student.id];
-              const pct = score === null || score === undefined 
-                ? null 
-                : (a.maxScore ? (score / a.maxScore) * 100 : score);
-              const { year, term } = getAssessmentYearTerm(a);
-              
-              return (
-                <tr key={a.id} style={{ borderBottom: '1px solid #e5e7eb' }}>
-                  <td style={{ padding: '0.75rem', border: '1px solid #d1d5db' }}>{a.name}</td>
-                  <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
-                    {score !== null && score !== undefined ? score : '—'}
+            {markRows.map((row) => (
+              <tr key={row.key} style={{ borderBottom: '1px solid #e5e7eb' }}>
+                <td style={{ padding: '0.75rem', border: '1px solid #d1d5db' }}>{row.label}</td>
+                <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
+                  {row.score !== null ? row.score : '—'}
+                </td>
+                <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
+                  {row.max || '—'}
+                </td>
+                <td style={{ 
+                  padding: '0.75rem', 
+                  textAlign: 'center', 
+                  border: '1px solid #d1d5db',
+                  fontWeight: '600',
+                  color: row.pct !== null && row.pct >= 70 ? '#16a34a' : row.pct !== null && row.pct >= 50 ? '#f59e0b' : '#ef4444'
+                }}>
+                  {row.pct !== null ? `${row.pct.toFixed(1)}%` : '—'}
+                </td>
+                {isALevel && (
+                  <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db', fontWeight: '600' }}>
+                    {row.grade ?? '—'}
                   </td>
-                  <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
-                    {a.maxScore || '—'}
-                  </td>
-                  <td style={{ 
-                    padding: '0.75rem', 
-                    textAlign: 'center', 
-                    border: '1px solid #d1d5db',
-                    fontWeight: '600',
-                    color: pct !== null && pct >= 70 ? '#16a34a' : pct !== null && pct >= 50 ? '#f59e0b' : '#ef4444'
-                  }}>
-                    {pct !== null ? `${pct.toFixed(1)}%` : '—'}
-                  </td>
-                  <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>{year}</td>
-                  <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>{term}</td>
-                </tr>
-              );
-            })}
+                )}
+                <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>{row.year}</td>
+                <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>{row.term}</td>
+              </tr>
+            ))}
           </tbody>
           <tfoot>
             <tr style={{ background: '#f9fafb', fontWeight: 'bold' }}>
               <td style={{ padding: '0.75rem', border: '1px solid #d1d5db' }}>Summary</td>
               <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
-                {validScores.filter(s => s?.score !== null && s?.score !== undefined).length} / {assessments.length}
+                {markRows.filter((row) => row.score !== null).length} / {markRows.length}
               </td>
               <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>-</td>
               <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db', color: '#16a34a' }}>
                 {avgPercent !== null ? `${avgPercent.toFixed(1)}%` : '—'}
               </td>
+              {isALevel && (
+                <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>
+                  {avgPercent !== null ? gradeFromPercent(avgPercent) : '—'}
+                </td>
+              )}
               <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>-</td>
               <td style={{ padding: '0.75rem', textAlign: 'center', border: '1px solid #d1d5db' }}>-</td>
             </tr>

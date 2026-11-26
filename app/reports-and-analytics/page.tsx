@@ -2,7 +2,25 @@
 import { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSchoolData, SubjectEntry, Student } from "../context/SchoolDataContext";
+import { ALEVEL_SUBJECTS_CONFIG, getSubjectPapers } from "../context/alevelConfig";
+import {
+  calculateFinalPaperScore,
+  calculatePaperGrade,
+  calculateSubsidiaryGrade,
+  calculateUACESubjectGrade,
+  getSubjectGradeComment,
+} from "../utils/alevelGrades";
 import { isSubjectOptional, studentTakesSubject } from "../utils/studentSubjects";
+
+// One A-Level report row: a subject with its paper marks and UACE subject grade.
+type ALevelRow = {
+  subject: string;
+  initials: string;
+  marks: Record<string, string>;
+  finalPercent: number | null;
+  grade: string;
+  comment: string;
+};
 
 export default function ReportsAndAnalytics() {
   const { classes, teachers, catalog } = useSchoolData();
@@ -31,6 +49,8 @@ export default function ReportsAndAnalytics() {
 
   const studentForPrint = useMemo(() => students.find((s) => s.id === selectedStudentId) ?? null, [students, selectedStudentId]);
   const assessments = useMemo(() => currentClass?.assessments ?? [], [currentClass]);
+
+  const isALevel = currentClass?.level === "A";
 
   // Subject enrolment uses the category set on the Subjects (catalog) page.
   const takesSubject = useCallback(
@@ -71,6 +91,101 @@ export default function ReportsAndAnalytics() {
     const teacher = teachers.find((t) => t.id === teacherId);
     return teacher?.initials || "";
   }, [teachers]);
+
+  // A-Level paper columns: the papers used by this stream's subjects (P1, P2, …).
+  const paperLabels = useMemo(() => {
+    if (!isALevel) return [];
+    const labels = new Set<string>();
+    (currentStream?.subjects ?? []).forEach((subEntry: SubjectEntry) => {
+      getSubjectPapers(subEntry.name, subEntry.papers).forEach((paper) => labels.add(paper));
+    });
+    return Array.from(labels).sort();
+  }, [isALevel, currentStream]);
+
+  // A-Level report rows: one row per subject, one entry per paper mark, and the
+  // UACE subject grade derived from the paper grades.
+  const buildALevelRows = useCallback((student: Student | null): ALevelRow[] => {
+    const options = { level: "A" as const, catalog };
+
+    return (currentStream?.subjects ?? [])
+      .filter((subEntry: SubjectEntry) => {
+        const subjectOptions = { ...options, subjectEntry: subEntry };
+        return student
+          ? studentTakesSubject(student, subEntry.name, subjectOptions)
+          : !isSubjectOptional(subEntry.name, subjectOptions);
+      })
+      .map((subEntry: SubjectEntry) => {
+        const papers = getSubjectPapers(subEntry.name, subEntry.papers);
+        const config = ALEVEL_SUBJECTS_CONFIG[subEntry.name];
+        const studentId = student?.id ?? "";
+        const marks: Record<string, string> = {};
+        const paperGrades: string[] = [];
+        const paperPercentages: number[] = [];
+
+        papers.forEach((paper) => {
+          const recorded = assessments.find(
+            (a) => typeof a.paperScores?.[subEntry.name]?.[paper]?.[studentId] === "number"
+          );
+          const rawMark = recorded?.paperScores?.[subEntry.name]?.[paper]?.[studentId];
+          const maxScore = recorded?.maxScore;
+          marks[paper] = typeof rawMark === "number" ? `${rawMark}${maxScore ? `/${maxScore}` : ""}` : "";
+
+          const percent = calculateFinalPaperScore(
+            assessments.map((a) => ({
+              score: a.paperScores?.[subEntry.name]?.[paper]?.[studentId],
+              maxScore: a.maxScore,
+            }))
+          );
+          if (percent !== null) {
+            paperGrades.push(calculatePaperGrade(percent));
+            paperPercentages.push(percent);
+          }
+        });
+
+        const finalPercent = paperPercentages.length
+          ? Math.round(paperPercentages.reduce((total, value) => total + value, 0) / paperPercentages.length)
+          : null;
+
+        let grade = "—";
+        if (config) {
+          grade = config.type === "subsidiary"
+            ? calculateSubsidiaryGrade(paperGrades).grade
+            : calculateUACESubjectGrade(paperGrades, config.papers.length >= 3 ? "three-paper" : "two-paper").grade;
+        } else if (finalPercent !== null) {
+          grade = calculatePaperGrade(finalPercent);
+        }
+
+        return {
+          subject: subEntry.name,
+          initials: getTeacherInitials(subEntry.teacherId),
+          marks,
+          finalPercent,
+          grade,
+          comment: getSubjectGradeComment(grade),
+        };
+      });
+  }, [currentStream, assessments, catalog, getTeacherInitials]);
+
+  // A-Level rows for the student on screen, plus the overall mean and grade.
+  const aLevelRows = useMemo(() => (isALevel ? buildALevelRows(studentForPrint) : []), [isALevel, buildALevelRows, studentForPrint]);
+
+  const aLevelOverall = useMemo(() => {
+    const percents = aLevelRows
+      .map((row) => row.finalPercent)
+      .filter((value): value is number => typeof value === "number");
+    const percentage = percents.length ? percents.reduce((sum, value) => sum + value, 0) / percents.length : null;
+    return { percentage, grade: percentage === null ? "—" : calculatePaperGrade(percentage) };
+  }, [aLevelRows]);
+
+  // Paper grades are rendered as D1 … F9; the comment boxes below speak in
+  // A/B/C/D/E terms, so map the overall paper grade onto that scale.
+  function aLevelCommentTier(grade: string): string {
+    if (grade === "D1" || grade === "D2") return "A";
+    if (grade === "C3") return "B";
+    if (grade === "C4" || grade === "C5" || grade === "C6") return "C";
+    if (grade === "P7" || grade === "P8") return "D";
+    return "E";
+  }
 
   // Find Activity of Integration assessments
   const activityAssessments = useMemo(() => {
@@ -147,6 +262,11 @@ export default function ReportsAndAnalytics() {
   const overallGrades = reportRows.map((r) => r.hundred).filter((h) => h !== "") as string[];
   const overallPercentage = overallGrades.length > 0 ? (overallGrades.reduce((sum, val) => sum + parseFloat(val), 0) as number) / overallGrades.length : null;
   const overallGrade = getGrade(overallPercentage);
+
+  // A-Level is reported per paper, so its overall figure comes from those rows.
+  const previewPercentage = isALevel ? aLevelOverall.percentage : overallPercentage;
+  const previewGrade = isALevel ? aLevelOverall.grade : overallGrade;
+  const previewCommentTier = isALevel ? aLevelCommentTier(previewGrade) : overallGrade;
 
   // Compute printable list
   const printableStudents = useMemo(() => {
@@ -291,43 +411,74 @@ export default function ReportsAndAnalytics() {
                 </div>
 
                 {/* Marks Table */}
-                <table className="preview-table">
-                  <thead>
-                    <tr>
-                      <th rowSpan={2}>SUBJECT</th>
-                      <th colSpan={2}>TEST SCORES</th>
-                      <th rowSpan={2}>20%</th>
-                      <th rowSpan={2}>80%</th>
-                      <th rowSpan={2}>100%</th>
-                      <th rowSpan={2}>GRADE</th>
-                      <th rowSpan={2}>COMMENTS</th>
-                      <th rowSpan={2}>T. INITIALS</th>
-                    </tr>
-                    <tr>
-                      <th>C1</th>
-                      <th>C2</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reportRows.map((row, idx) => (
-                      <tr key={idx}>
-                        <td className="cell-subject">{row.subject}</td>
-                        <td>{row.c1}</td>
-                        <td>{row.c2}</td>
-                        <td>{row.twenty}</td>
-                        <td>{row.eighty}</td>
-                        <td className="total-cell">{row.hundred}</td>
-                        <td className="grade-cell">{row.grade}</td>
-                        <td className="comment-cell">{row.comment}</td>
-                        <td>{row.initials}</td>
+                {isALevel ? (
+                  <table className="preview-table">
+                    <thead>
+                      <tr>
+                        <th>SUBJECT</th>
+                        {paperLabels.map((paper) => (
+                          <th key={paper}>{paper}</th>
+                        ))}
+                        <th>FINAL %</th>
+                        <th>GRADE</th>
+                        <th>COMMENTS</th>
+                        <th>T. INITIALS</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {aLevelRows.map((row) => (
+                        <tr key={row.subject}>
+                          <td className="cell-subject">{row.subject}</td>
+                          {paperLabels.map((paper) => (
+                            <td key={paper}>{row.marks[paper] ?? ""}</td>
+                          ))}
+                          <td className="total-cell">{row.finalPercent ?? ""}</td>
+                          <td className="grade-cell">{row.grade}</td>
+                          <td className="comment-cell">{row.comment}</td>
+                          <td>{row.initials}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="preview-table">
+                    <thead>
+                      <tr>
+                        <th rowSpan={2}>SUBJECT</th>
+                        <th colSpan={2}>TEST SCORES</th>
+                        <th rowSpan={2}>20%</th>
+                        <th rowSpan={2}>80%</th>
+                        <th rowSpan={2}>100%</th>
+                        <th rowSpan={2}>GRADE</th>
+                        <th rowSpan={2}>COMMENTS</th>
+                        <th rowSpan={2}>T. INITIALS</th>
+                      </tr>
+                      <tr>
+                        <th>C1</th>
+                        <th>C2</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {reportRows.map((row, idx) => (
+                        <tr key={idx}>
+                          <td className="cell-subject">{row.subject}</td>
+                          <td>{row.c1}</td>
+                          <td>{row.c2}</td>
+                          <td>{row.twenty}</td>
+                          <td>{row.eighty}</td>
+                          <td className="total-cell">{row.hundred}</td>
+                          <td className="grade-cell">{row.grade}</td>
+                          <td className="comment-cell">{row.comment}</td>
+                          <td>{row.initials}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
 
                 {/* Summary */}
                 <div className="preview-summary">
-                  <strong>OVERALL PERFORMANCE:</strong> {overallPercentage !== null ? `${Math.round(overallPercentage as number)}% - Grade ${overallGrade}` : "No grades recorded"}
+                  <strong>OVERALL PERFORMANCE:</strong> {previewPercentage !== null ? `${Math.round(previewPercentage as number)}% - Grade ${previewGrade}` : "No grades recorded"}
                 </div>
 
                 {/* Comments */}
@@ -335,10 +486,10 @@ export default function ReportsAndAnalytics() {
                   <div className="comment-box">
                     <div className="comment-title">Class Teacher&apos;s Comment:</div>
                     <div className="preview-comment-text">
-                      {overallGrade === "A" ? `${studentForPrint?.firstName || "This student"} has demonstrated excellent performance across all subjects. Outstanding achievement and maintains high standards. Keep up the exemplary work.` :
-                       overallGrade === "B" ? `${studentForPrint?.firstName || "This student"} has shown good performance throughout the term. Continue working hard to maintain these results.` :
-                       overallGrade === "C" ? `${studentForPrint?.firstName || "This student"} has achieved satisfactory results. There is room for improvement. We encourage more effort and dedication.` :
-                       overallGrade === "D" || overallGrade === "E" ? `${studentForPrint?.firstName || "This student"} needs to put in more effort to improve performance. We request parental support to ensure better results.` :
+                      {previewCommentTier === "A" ? `${studentForPrint?.firstName || "This student"} has demonstrated excellent performance across all subjects. Outstanding achievement and maintains high standards. Keep up the exemplary work.` :
+                       previewCommentTier === "B" ? `${studentForPrint?.firstName || "This student"} has shown good performance throughout the term. Continue working hard to maintain these results.` :
+                       previewCommentTier === "C" ? `${studentForPrint?.firstName || "This student"} has achieved satisfactory results. There is room for improvement. We encourage more effort and dedication.` :
+                       previewCommentTier === "D" || previewCommentTier === "E" ? `${studentForPrint?.firstName || "This student"} needs to put in more effort to improve performance. We request parental support to ensure better results.` :
                        "No grades recorded for this term."}
                     </div>
                     <div className="signature-area">
@@ -355,10 +506,10 @@ export default function ReportsAndAnalytics() {
                   <div className="comment-box">
                     <div className="comment-title">Head Teacher&apos;s Comment:</div>
                     <div className="preview-comment-text">
-                      {overallGrade === "A" ? `${studentForPrint?.firstName || "This student"} is an outstanding student with excellent academic performance. We commend the high standards maintained. Best wishes for continued success.` :
-                       overallGrade === "B" ? `${studentForPrint?.firstName || "This student"} has performed well this term. We encourage maintaining the momentum and striving for even better results.` :
-                       overallGrade === "C" ? `${studentForPrint?.firstName || "This student"} has achieved acceptable results. We recommend increased effort to improve academic standing.` :
-                       overallGrade === "D" || overallGrade === "E" ? `${studentForPrint?.firstName || "This student"} performance is below expectations. Urgent attention and intervention are needed. We request close cooperation from parents/guardians.` :
+                      {previewCommentTier === "A" ? `${studentForPrint?.firstName || "This student"} is an outstanding student with excellent academic performance. We commend the high standards maintained. Best wishes for continued success.` :
+                       previewCommentTier === "B" ? `${studentForPrint?.firstName || "This student"} has performed well this term. We encourage maintaining the momentum and striving for even better results.` :
+                       previewCommentTier === "C" ? `${studentForPrint?.firstName || "This student"} has achieved acceptable results. We recommend increased effort to improve academic standing.` :
+                       previewCommentTier === "D" || previewCommentTier === "E" ? `${studentForPrint?.firstName || "This student"} performance is below expectations. Urgent attention and intervention are needed. We request close cooperation from parents/guardians.` :
                        "No grades recorded for this term."}
                     </div>
                     <div className="signature-area">
@@ -466,6 +617,20 @@ export default function ReportsAndAnalytics() {
           const studentOverallPercentage = studentOverallGrades.length > 0 ? (studentOverallGrades.reduce((sum, val) => sum + parseFloat(val), 0) as number) / studentOverallGrades.length : null;
           const studentOverallGrade = getGrade(studentOverallPercentage);
 
+          // A-Level prints per-paper marks with UACE grades.
+          const studentALevelRows = isALevel ? buildALevelRows(st) : [];
+          const studentALevelPercents = studentALevelRows
+            .map((row) => row.finalPercent)
+            .filter((value): value is number => typeof value === "number");
+          const studentALevelPercentage = studentALevelPercents.length
+            ? studentALevelPercents.reduce((sum, value) => sum + value, 0) / studentALevelPercents.length
+            : null;
+          const printPercentage = isALevel ? studentALevelPercentage : studentOverallPercentage;
+          const printGrade = isALevel
+            ? (studentALevelPercentage === null ? "—" : calculatePaperGrade(studentALevelPercentage))
+            : studentOverallGrade;
+          const printCommentTier = isALevel ? aLevelCommentTier(printGrade) : studentOverallGrade;
+
           return (
             <div key={st.id} className="report-page">
               {/* Header */}
@@ -502,58 +667,96 @@ export default function ReportsAndAnalytics() {
               </div>
 
               {/* Marks Table */}
-              <table className="marks-table">
-                <thead>
-                  <tr>
-                    <th rowSpan={2} className="col-subject">SUBJECT</th>
-                    <th colSpan={2} className="col-tests">TEST SCORES</th>
-                    <th rowSpan={2} className="col-20">20%</th>
-                    <th rowSpan={2} className="col-80">80%</th>
-                    <th rowSpan={2} className="col-100">100%</th>
-                    <th rowSpan={2} className="col-grade">GRADE</th>
-                    <th rowSpan={2} className="col-comments">COMMENTS</th>
-                    <th rowSpan={2} className="col-initials">T. INITIALS</th>
-                  </tr>
-                  <tr>
-                    <th className="col-c1">C1</th>
-                    <th className="col-c2">C2</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {studentReportRows.map((row, idx) => (
-                    <tr key={idx}>
-                      <td className="cell-subject">{row.subject}</td>
-                      <td className="cell-center">{row.c1}</td>
-                      <td className="cell-center">{row.c2}</td>
-                      <td className="cell-center">{row.twenty}</td>
-                      <td className="cell-center">{row.eighty}</td>
-                      <td className="cell-center">{row.hundred}</td>
-                      <td className="cell-center">{row.grade}</td>
-                      <td className="cell-comment">{row.comment}</td>
-                      <td className="cell-center">{row.initials}</td>
+              {isALevel ? (
+                <table className="marks-table">
+                  <thead>
+                    <tr>
+                      <th className="col-subject">SUBJECT</th>
+                      {paperLabels.map((paper) => (
+                        <th key={paper}>{paper}</th>
+                      ))}
+                      <th>FINAL %</th>
+                      <th className="col-grade">GRADE</th>
+                      <th className="col-comments">COMMENTS</th>
+                      <th className="col-initials">T. INITIALS</th>
                     </tr>
-                  ))}
-                  {studentReportRows.length < 10 && Array.from({ length: 10 - studentReportRows.length }).map((_, i) => (
-                    <tr key={`empty-${i}`}>
-                      <td>&nbsp;</td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
+                  </thead>
+                  <tbody>
+                    {studentALevelRows.map((row) => (
+                      <tr key={row.subject}>
+                        <td className="cell-subject">{row.subject}</td>
+                        {paperLabels.map((paper) => (
+                          <td key={paper} className="cell-center">{row.marks[paper] ?? ""}</td>
+                        ))}
+                        <td className="cell-center">{row.finalPercent ?? ""}</td>
+                        <td className="cell-center">{row.grade}</td>
+                        <td className="cell-comment">{row.comment}</td>
+                        <td className="cell-center">{row.initials}</td>
+                      </tr>
+                    ))}
+                    {studentALevelRows.length < 10 && Array.from({ length: 10 - studentALevelRows.length }).map((_, i) => (
+                      <tr key={`empty-${i}`}>
+                        {Array.from({ length: paperLabels.length + 5 }).map((__, j) => (
+                          <td key={j}>&nbsp;</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="marks-table">
+                  <thead>
+                    <tr>
+                      <th rowSpan={2} className="col-subject">SUBJECT</th>
+                      <th colSpan={2} className="col-tests">TEST SCORES</th>
+                      <th rowSpan={2} className="col-20">20%</th>
+                      <th rowSpan={2} className="col-80">80%</th>
+                      <th rowSpan={2} className="col-100">100%</th>
+                      <th rowSpan={2} className="col-grade">GRADE</th>
+                      <th rowSpan={2} className="col-comments">COMMENTS</th>
+                      <th rowSpan={2} className="col-initials">T. INITIALS</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                    <tr>
+                      <th className="col-c1">C1</th>
+                      <th className="col-c2">C2</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {studentReportRows.map((row, idx) => (
+                      <tr key={idx}>
+                        <td className="cell-subject">{row.subject}</td>
+                        <td className="cell-center">{row.c1}</td>
+                        <td className="cell-center">{row.c2}</td>
+                        <td className="cell-center">{row.twenty}</td>
+                        <td className="cell-center">{row.eighty}</td>
+                        <td className="cell-center">{row.hundred}</td>
+                        <td className="cell-center">{row.grade}</td>
+                        <td className="cell-comment">{row.comment}</td>
+                        <td className="cell-center">{row.initials}</td>
+                      </tr>
+                    ))}
+                    {studentReportRows.length < 10 && Array.from({ length: 10 - studentReportRows.length }).map((_, i) => (
+                      <tr key={`empty-${i}`}>
+                        <td>&nbsp;</td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
 
               {/* Summary */}
               <div className="summary-section">
                 <div className="overall-performance">
                   <span className="label">OVERALL PERFORMANCE:</span>
-                  <span className="value">{studentOverallPercentage !== null ? `${Math.round(studentOverallPercentage)}% - Grade ${studentOverallGrade}` : "No grades recorded"}</span>
+                  <span className="value">{printPercentage !== null ? `${Math.round(printPercentage)}% - Grade ${printGrade}` : "No grades recorded"}</span>
                 </div>
               </div>
 
@@ -562,10 +765,10 @@ export default function ReportsAndAnalytics() {
                 <div className="comment-box">
                   <div className="comment-title">Class Teacher&apos;s Comment:</div>
                   <div className="comment-line">
-                    {studentOverallGrade === "A" ? `${st.firstName || "This student"} has demonstrated excellent performance across all subjects. Outstanding achievement and maintains high standards. Keep up the exemplary work.` :
-                     studentOverallGrade === "B" ? `${st.firstName || "This student"} has shown good performance throughout the term. Continue working hard to maintain these results.` :
-                     studentOverallGrade === "C" ? `${st.firstName || "This student"} has achieved satisfactory results. There is room for improvement. We encourage more effort and dedication.` :
-                     studentOverallGrade === "D" || studentOverallGrade === "E" ? `${st.firstName || "This student"} needs to put in more effort to improve performance. We request parental support to ensure better results.` :
+                    {printCommentTier === "A" ? `${st.firstName || "This student"} has demonstrated excellent performance across all subjects. Outstanding achievement and maintains high standards. Keep up the exemplary work.` :
+                     printCommentTier === "B" ? `${st.firstName || "This student"} has shown good performance throughout the term. Continue working hard to maintain these results.` :
+                     printCommentTier === "C" ? `${st.firstName || "This student"} has achieved satisfactory results. There is room for improvement. We encourage more effort and dedication.` :
+                     printCommentTier === "D" || printCommentTier === "E" ? `${st.firstName || "This student"} needs to put in more effort to improve performance. We request parental support to ensure better results.` :
                      "No grades recorded for this term."}
                   </div>
                   <div className="signature-area">
@@ -582,10 +785,10 @@ export default function ReportsAndAnalytics() {
                 <div className="comment-box">
                   <div className="comment-title">Head Teacher&apos;s Comment:</div>
                   <div className="comment-line">
-                    {studentOverallGrade === "A" ? `${st.firstName || "This student"} is an outstanding student with excellent academic performance. We commend the high standards maintained. Best wishes for continued success.` :
-                     studentOverallGrade === "B" ? `${st.firstName || "This student"} has performed well this term. We encourage maintaining the momentum and striving for even better results.` :
-                     studentOverallGrade === "C" ? `${st.firstName || "This student"} has achieved acceptable results. We recommend increased effort to improve academic standing.` :
-                     studentOverallGrade === "D" || studentOverallGrade === "E" ? `${st.firstName || "This student"} performance is below expectations. Urgent attention and intervention are needed. We request close cooperation from parents/guardians.` :
+                    {printCommentTier === "A" ? `${st.firstName || "This student"} is an outstanding student with excellent academic performance. We commend the high standards maintained. Best wishes for continued success.` :
+                     printCommentTier === "B" ? `${st.firstName || "This student"} has performed well this term. We encourage maintaining the momentum and striving for even better results.` :
+                     printCommentTier === "C" ? `${st.firstName || "This student"} has achieved acceptable results. We recommend increased effort to improve academic standing.` :
+                     printCommentTier === "D" || printCommentTier === "E" ? `${st.firstName || "This student"} performance is below expectations. Urgent attention and intervention are needed. We request close cooperation from parents/guardians.` :
                      "No grades recorded for this term."}
                   </div>
                   <div className="signature-area">

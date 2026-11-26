@@ -33,8 +33,19 @@ export const ALEVEL_SUBJECTS_CONFIG: Record<string, { papers: string[], type: 'p
   // Subsidiary Subjects (Compulsory)
   'General Paper': { papers: ['P1'], type: 'subsidiary' },
   'Subsidiary Mathematics': { papers: ['P1'], type: 'subsidiary' },
-  'Subdiary Computer': { papers: ['P1', 'P2'], type: 'subsidiary' },
+  'Subsidiary Computer': { papers: ['P1', 'P2'], type: 'subsidiary' },
 };
+
+/**
+ * Papers a subject is examined in.
+ * A stream subject's own paper list wins; otherwise the curriculum default for
+ * the subject is used. Returns an empty array for subjects without papers
+ * (O-Level, or an A-Level subject with no configured papers).
+ */
+export function getSubjectPapers(subjectName: string, explicitPapers?: string[]): string[] {
+  if (explicitPapers && explicitPapers.length > 0) return explicitPapers;
+  return ALEVEL_SUBJECTS_CONFIG[subjectName]?.papers ?? [];
+}
 
 export type ALevelGrade = 'A' | 'B' | 'C' | 'D' | 'E' | 'O' | 'F';
 

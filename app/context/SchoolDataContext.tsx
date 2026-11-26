@@ -447,6 +447,10 @@ const EMPTY_TEACHERS: Teacher[] = [];
 type ClassesPayload = { revision: number; classes: ClassItem[] };
 
 export function SchoolDataProvider({ children }: { children: React.ReactNode }) {
+  const { isAuthenticated } = useAuth();
+
+  // Polling is tied to the session: a signed-out tab (including one closed by the
+  // idle timeout) stops calling the API instead of pulling the school blob forever.
   const { data: classesData, error: classesError, isLoading: classesLoading } = useSWR<ClassesPayload>(
     `${API_URL}/classes`,
     fetcher,
@@ -455,7 +459,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
       // Every poll is a full read and download of the whole school blob, so
       // each open tab costs real disk IO. Local edits are authoritative and
       // saves are queue-serialized, so a 5 minute floor is plenty.
-      refreshInterval: 300000,
+      refreshInterval: isAuthenticated ? 300000 : 0,
       revalidateOnFocus: false,
       dedupingInterval: 10000
     }
@@ -464,7 +468,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     `${API_URL}/teachers`,
     fetcher, {
     fallbackData: EMPTY_TEACHERS,
-    refreshInterval: 120000,
+    refreshInterval: isAuthenticated ? 120000 : 0,
     revalidateOnFocus: false
   }
   );
@@ -472,7 +476,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     `${API_URL}/catalog`,
     fetcher, {
     fallbackData: defaultCatalog,
-    refreshInterval: 300000,
+    refreshInterval: isAuthenticated ? 300000 : 0,
     revalidateOnFocus: false
   }
   );
@@ -1871,7 +1875,26 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     if (!selectedClass) return [];
     const totalStudents = selectedClass.streams.reduce((sum, stream) => sum + stream.students.length, 0);
     return (selectedClass.assessments ?? []).map((assessment) => {
-      const numericScores = Object.values(assessment.scores).filter((value): value is number => typeof value === 'number');
+      // Marks live in three places: the legacy general map, per-subject maps, and
+      // (A-Level) per-paper maps. All three count towards the summary.
+      const numericScores: number[] = [];
+      const scoredStudents = new Set<string>();
+      const collect = (studentId: string, value: number | null | undefined) => {
+        if (typeof value !== 'number') return;
+        numericScores.push(value);
+        scoredStudents.add(studentId);
+      };
+
+      Object.entries(assessment.scores ?? {}).forEach(([studentId, value]) => collect(studentId, value));
+      Object.values(assessment.subjectScores ?? {}).forEach((byStudent) => {
+        Object.entries(byStudent ?? {}).forEach(([studentId, value]) => collect(studentId, value));
+      });
+      Object.values(assessment.paperScores ?? {}).forEach((byPaper) => {
+        Object.values(byPaper ?? {}).forEach((byStudent) => {
+          Object.entries(byStudent ?? {}).forEach(([studentId, value]) => collect(studentId, value));
+        });
+      });
+
       const average = numericScores.length > 0 ? numericScores.reduce((sum, value) => sum + value, 0) / numericScores.length : null;
       return {
         assessmentId: assessment.id,
@@ -1882,7 +1905,9 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
         min: numericScores.length > 0 ? Math.min(...numericScores) : null,
         max: numericScores.length > 0 ? Math.max(...numericScores) : null,
         count: numericScores.length,
-        missing: Math.max(0, totalStudents - numericScores.length),
+        // A student counts as submitted once any of their marks is recorded, so a
+        // student with several paper marks is not counted more than once.
+        missing: Math.max(0, totalStudents - scoredStudents.size),
       };
     });
   }, [classes]);
@@ -1900,8 +1925,15 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
       stream.subjects.forEach((subject) => {
         const subjectName = typeof subject === 'string' ? subject : subject.name;
         const subjectScores = assessment.subjectScores?.[subjectName] ?? {};
+        const paperScores = assessment.paperScores?.[subjectName] ?? {};
 
-        const hasAnyScores = Object.values(subjectScores).some((v) => typeof v === 'number');
+        // A-Level subjects are marked per paper, so a subject counts as scored
+        // when either its subject map or any of its paper maps holds a mark.
+        const hasAnyScores =
+          Object.values(subjectScores).some((v) => typeof v === 'number') ||
+          Object.values(paperScores).some((byStudent) =>
+            Object.values(byStudent ?? {}).some((v) => typeof v === 'number')
+          );
 
         if (!hasAnyScores && stream.students.length > 0) {
           const teacher = typeof subject === 'string' ? undefined : (subject.teacherId ? teachers.find((t) => t.id === subject.teacherId) : undefined);

@@ -5,8 +5,46 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useSchoolData, SubjectEntry, Assessment } from "../../context/SchoolDataContext";
 import { studentTakesSubject } from "../../utils/studentSubjects";
+import { getSubjectPapers } from "../../context/alevelConfig";
 
 type ViewMode = 'classlist' | 'marksheet' | 'term' | 'completion';
+
+// A table column. O-Level subjects produce one column each; A-Level subjects are
+// expanded into one column per paper so every paper's mark is visible.
+type MarksheetColumn = {
+  key: string;
+  label: string;
+  title: string;
+  subject: SubjectEntry;
+  paper: string | null;
+};
+
+// Helper to shorten subject names
+function shortenSubject(name: string): string {
+  const words = name.split(" ");
+  if (words.length >= 2) {
+    return (words[0][0] + words[1][0]).toUpperCase();
+  }
+  return name.substring(0, 3).toUpperCase();
+}
+
+// Read one column's mark for a student: the paper mark for a paper column,
+// otherwise the subject-level mark, falling back to the legacy general map.
+function getColumnScore(
+  assessment: Assessment | undefined,
+  column: MarksheetColumn,
+  studentId: string
+): number | null {
+  if (!assessment) return null;
+  if (column.paper) {
+    const paperScore = assessment.paperScores?.[column.subject.name]?.[column.paper]?.[studentId];
+    return typeof paperScore === 'number' ? paperScore : null;
+  }
+  const subjectScore = assessment.subjectScores?.[column.subject.name]?.[studentId];
+  if (typeof subjectScore === 'number') return subjectScore;
+  const generalScore = assessment.scores?.[studentId];
+  return typeof generalScore === 'number' ? generalScore : null;
+}
 
 export default function MarksheetsPage() {
   const { classes, teachers, catalog } = useSchoolData();
@@ -35,22 +73,35 @@ export default function MarksheetsPage() {
 
   const assessments = useMemo(() => currentClass?.assessments ?? [], [currentClass]);
 
-  // Get all unique subjects from the stream
-  const subjects = useMemo(() => {
-    return (currentStream?.subjects ?? [])
-      .filter((subEntry: SubjectEntry) => {
-        return true;
-      });
-  }, [currentStream]);
+  const isALevel = currentClass?.level === 'A';
 
-  // Helper to shorten subject names
-  const shortenSubject = (name: string): string => {
-    const words = name.split(" ");
-    if (words.length >= 2) {
-      return (words[0][0] + words[1][0]).toUpperCase();
-    }
-    return name.substring(0, 3).toUpperCase();
-  };
+  // Table columns: A-Level subjects expand into one column per paper.
+  const columns = useMemo<MarksheetColumn[]>(() => {
+    const cols: MarksheetColumn[] = [];
+    (currentStream?.subjects ?? []).forEach((subEntry: SubjectEntry) => {
+      const papers = isALevel ? getSubjectPapers(subEntry.name, subEntry.papers) : [];
+      if (papers.length > 0) {
+        papers.forEach((paper) => {
+          cols.push({
+            key: `${subEntry.name}::${paper}`,
+            label: `${shortenSubject(subEntry.name)} ${paper}`,
+            title: `${subEntry.name} — ${paper}`,
+            subject: subEntry,
+            paper,
+          });
+        });
+      } else {
+        cols.push({
+          key: subEntry.name,
+          label: shortenSubject(subEntry.name),
+          title: subEntry.name,
+          subject: subEntry,
+          paper: null,
+        });
+      }
+    });
+    return cols;
+  }, [currentStream, isALevel]);
 
   const handleExportCSV = useCallback(() => {
     if (!currentClass || !currentStream || students.length === 0) return;
@@ -67,11 +118,11 @@ export default function MarksheetsPage() {
       const assessment = assessments.find(a => a.id === selectedAssessmentId) || assessments[0];
       if (!assessment) return;
       
-      headers = ["No.", "Student ID", "First Name", "Second Name", ...subjects.map(s => s.name), "Total", "Avg"];
+      headers = ["No.", "Student ID", "First Name", "Second Name", ...columns.map(c => c.title), "Total", "Avg"];
       rows = students.map((student, idx) => {
-        const studentScores = subjects.map(sub => {
-          const score = assessment.subjectScores?.[sub.name]?.[student.id] ?? assessment.scores?.[student.id];
-          return typeof score === 'number' ? score : '';
+        const studentScores = columns.map(col => {
+          const score = getColumnScore(assessment, col, student.id);
+          return score === null ? '' : score;
         });
         const numericScores = studentScores.filter(s => typeof s === 'number') as number[];
         const total = numericScores.reduce((a, b) => a + b, 0);
@@ -83,19 +134,19 @@ export default function MarksheetsPage() {
       const assessment = assessments.find(a => a.id === selectedAssessmentId) || assessments[0];
       if (!assessment) return;
       
-      headers = ["No.", "Student ID", "First Name", "Second Name", ...subjects.map(s => s.name), "Missing Count"];
+      headers = ["No.", "Student ID", "First Name", "Second Name", ...columns.map(c => c.title), "Missing Count"];
       rows = students.map((student, idx) => {
         let missingCount = 0;
-        const status = subjects.map(sub => {
-          const hasSubject = studentTakesSubject(student, sub.name, {
+        const status = columns.map(col => {
+          const hasSubject = studentTakesSubject(student, col.subject.name, {
             level: currentClass?.level ?? 'O',
             catalog,
-            subjectEntry: sub,
+            subjectEntry: col.subject,
           });
           if (!hasSubject) return 'N/A';
           
-          const score = assessment.subjectScores?.[sub.name]?.[student.id] ?? assessment.scores?.[student.id];
-          if (typeof score === 'number') return 'Entered';
+          const score = getColumnScore(assessment, col, student.id);
+          if (score !== null) return 'Entered';
           missingCount++;
           return 'Missing';
         });
@@ -103,14 +154,14 @@ export default function MarksheetsPage() {
       });
       fileName = `${currentClass.name}_${currentStream.name}_${assessment.name}_completion_audit.csv`;
     } else if (viewMode === 'term') {
-      headers = ["No.", "Student ID", "First Name", "Second Name", ...subjects.map(s => s.name), "Total", "Avg"];
+      headers = ["No.", "Student ID", "First Name", "Second Name", ...columns.map(c => c.title), "Total", "Avg"];
       rows = students.map((student, idx) => {
-        const studentScores = subjects.map(sub => {
+        const studentScores = columns.map(col => {
           let subTotal = 0;
           let count = 0;
           assessments.forEach(a => {
-            const score = a.subjectScores?.[sub.name]?.[student.id] ?? a.scores?.[student.id];
-            if (typeof score === 'number') {
+            const score = getColumnScore(a, col, student.id);
+            if (score !== null) {
               subTotal += score;
               count++;
             }
@@ -139,7 +190,7 @@ export default function MarksheetsPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-  }, [currentClass, currentStream, students, subjects, assessments, viewMode, selectedAssessmentId]);
+  }, [currentClass, currentStream, students, columns, assessments, viewMode, selectedAssessmentId]);
 
   return (
     <div className="marksheets-page">
@@ -237,15 +288,15 @@ export default function MarksheetsPage() {
                     <th>Gender</th>
                   ) : viewMode === 'completion' ? (
                     <>
-                      {subjects.map(sub => (
-                        <th key={sub.name} title={sub.name}>{shortenSubject(sub.name)}</th>
+                      {columns.map(col => (
+                        <th key={col.key} title={col.title}>{col.label}</th>
                       ))}
                       <th style={{ backgroundColor: '#fef2f2', color: '#991b1b' }}>Missing</th>
                     </>
                   ) : (
                     <>
-                      {subjects.map(sub => (
-                        <th key={sub.name} title={sub.name}>{shortenSubject(sub.name)}</th>
+                      {columns.map(col => (
+                        <th key={col.key} title={col.title}>{col.label}</th>
                       ))}
                       <th>Total</th>
                       <th>Avg</th>
@@ -268,22 +319,22 @@ export default function MarksheetsPage() {
                         <td>{student.gender}</td>
                       ) : viewMode === 'completion' ? (
                         <>
-                          {subjects.map(sub => {
+                          {columns.map(col => {
                             const assessment = assessments.find(a => a.id === selectedAssessmentId) || assessments[0];
-                            const score = assessment?.subjectScores?.[sub.name]?.[student.id] ?? assessment?.scores?.[student.id];
-                            const hasSubject = studentTakesSubject(student, sub.name, {
+                            const score = getColumnScore(assessment, col, student.id);
+                            const hasSubject = studentTakesSubject(student, col.subject.name, {
                               level: currentClass?.level ?? 'O',
                               catalog,
-                              subjectEntry: sub,
+                              subjectEntry: col.subject,
                             });
                             
-                            if (!hasSubject) return <td key={sub.name} className="empty-cell">—</td>;
+                            if (!hasSubject) return <td key={col.key} className="empty-cell">—</td>;
                             
-                            if (typeof score === 'number') {
-                              return <td key={sub.name} style={{ color: '#10b981' }}>✓</td>;
+                            if (score !== null) {
+                              return <td key={col.key} style={{ color: '#10b981' }}>✓</td>;
                             }
                             rowCount++; // Track missing scores
-                            return <td key={sub.name} style={{ color: '#ef4444', fontWeight: 'bold' }}>✗</td>;
+                            return <td key={col.key} style={{ color: '#ef4444', fontWeight: 'bold' }}>✗</td>;
                           })}
                           <td style={{ backgroundColor: rowCount > 0 ? '#fef2f2' : 'transparent', color: '#ef4444', fontWeight: 'bold' }}>
                             {rowCount > 0 ? rowCount : '—'}
@@ -291,53 +342,53 @@ export default function MarksheetsPage() {
                         </>
                       ) : viewMode === 'marksheet' ? (
                         <>
-                          {subjects.map(sub => {
+                          {columns.map(col => {
                             const assessment = assessments.find(a => a.id === selectedAssessmentId) || assessments[0];
-                            const score = assessment?.subjectScores?.[sub.name]?.[student.id] ?? assessment?.scores?.[student.id];
-                            const hasSubject = studentTakesSubject(student, sub.name, {
+                            const score = getColumnScore(assessment, col, student.id);
+                            const hasSubject = studentTakesSubject(student, col.subject.name, {
                               level: currentClass?.level ?? 'O',
                               catalog,
-                              subjectEntry: sub,
+                              subjectEntry: col.subject,
                             });
                             
-                            if (!hasSubject) return <td key={sub.name} className="empty-cell">—</td>;
+                            if (!hasSubject) return <td key={col.key} className="empty-cell">—</td>;
                             
-                            if (typeof score === 'number') {
+                            if (score !== null) {
                               rowTotal += score;
                               rowCount++;
-                              return <td key={sub.name}>{score.toFixed(0)}</td>;
+                              return <td key={col.key}>{score.toFixed(0)}</td>;
                             }
-                            return <td key={sub.name} className="muted">?</td>;
+                            return <td key={col.key} className="muted">?</td>;
                           })}
                           <td className="bold">{rowCount > 0 ? rowTotal.toFixed(0) : '—'}</td>
                           <td className="bold">{rowCount > 0 ? (rowTotal / rowCount).toFixed(1) : '—'}</td>
                         </>
                       ) : (
                         <>
-                          {subjects.map(sub => {
+                          {columns.map(col => {
                             let subTotal = 0;
                             let subCount = 0;
                             assessments.forEach(a => {
-                              const score = a.subjectScores?.[sub.name]?.[student.id] ?? a.scores?.[student.id];
-                              if (typeof score === 'number') {
+                              const score = getColumnScore(a, col, student.id);
+                              if (score !== null) {
                                 subTotal += score;
                                 subCount++;
                               }
                             });
-                            const hasSubject = studentTakesSubject(student, sub.name, {
+                            const hasSubject = studentTakesSubject(student, col.subject.name, {
                               level: currentClass?.level ?? 'O',
                               catalog,
-                              subjectEntry: sub,
+                              subjectEntry: col.subject,
                             });
 
-                            if (!hasSubject) return <td key={sub.name} className="empty-cell">—</td>;
+                            if (!hasSubject) return <td key={col.key} className="empty-cell">—</td>;
                             
                             if (subCount > 0) {
                               rowTotal += subTotal;
                               rowCount++;
-                              return <td key={sub.name}>{subTotal.toFixed(0)}</td>;
+                              return <td key={col.key}>{subTotal.toFixed(0)}</td>;
                             }
-                            return <td key={sub.name} className="muted">?</td>;
+                            return <td key={col.key} className="muted">?</td>;
                           })}
                           <td className="bold">{rowCount > 0 ? rowTotal.toFixed(0) : '—'}</td>
                           <td className="bold">{rowCount > 0 ? (rowTotal / rowCount).toFixed(1) : '—'}</td>
