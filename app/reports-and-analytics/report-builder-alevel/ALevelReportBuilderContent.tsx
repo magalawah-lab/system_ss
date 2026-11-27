@@ -4,7 +4,7 @@ import React, { useCallback, useState, useMemo } from "react";
 import { Info } from "lucide-react";
 import Link from "next/link";
 import { useSchoolData } from "../../context/SchoolDataContext";
-import { ALEVEL_SUBJECTS_CONFIG } from "../../context/alevelConfig";
+import { ALEVEL_SUBJECTS_CONFIG, getSubjectPapers } from "../../context/alevelConfig";
 import AcademicYearSelector from "../../components/AcademicYearSelector";
 import { calculateFinalPaperScore, calculatePaperGrade, calculateUACESubjectGrade, calculateSubsidiaryGrade } from '../../utils/alevelGrades';
 
@@ -56,33 +56,34 @@ export default function ALevelReportBuilder() {
   }
 
   // Compute a single subject's grade, points and paper details for a given student.
-  const computeSubjectResult = useCallback((subjectName: string, sid: string) => {
+  const computeSubjectResult = useCallback((subjectName: string, explicitPapers: string[] | undefined, sid: string) => {
     const config = ALEVEL_SUBJECTS_CONFIG[subjectName];
+    // The stream's own paper list wins over the curriculum default. A subject the
+    // curriculum does not list by name - a school's own spelling such as "CRE" or
+    // "Fine Art" - is still examined in whatever papers were entered against it,
+    // so gating the whole computation on the config entry reported "No data" for
+    // subjects whose marks were sitting there all along.
+    const papers = getSubjectPapers(subjectName, explicitPapers);
     const paperGrades: string[] = [];
-    const paperScores: Record<string, string> = {};
     const paperDetails: Record<string, { score: string; grade: string }> = {};
 
-    if (config) {
-      config.papers.forEach(paper => {
-        const finalPaperScore = calculateFinalPaperScore(selectedAssessments.map((assessment) => ({
-          score: assessment.paperScores?.[subjectName]?.[paper]?.[sid],
-          maxScore: assessment.maxScore,
-        })));
+    papers.forEach(paper => {
+      const finalPaperScore = calculateFinalPaperScore(selectedAssessments.map((assessment) => ({
+        score: assessment.paperScores?.[subjectName]?.[paper]?.[sid],
+        maxScore: assessment.maxScore,
+      })));
 
-        if (finalPaperScore !== null) {
-          const roundedScore = finalPaperScore;
-          const paperGrade = calculatePaperGrade(roundedScore);
-          paperScores[paper] = roundedScore.toString();
-          paperDetails[paper] = { score: roundedScore.toString(), grade: paperGrade };
-          if (paperGrade) {
-            paperGrades.push(paperGrade);
-          }
-        } else {
-          paperScores[paper] = "—";
-          paperDetails[paper] = { score: "—", grade: "—" };
+      if (finalPaperScore !== null) {
+        const roundedScore = finalPaperScore;
+        const paperGrade = calculatePaperGrade(roundedScore);
+        paperDetails[paper] = { score: roundedScore.toString(), grade: paperGrade };
+        if (paperGrade) {
+          paperGrades.push(paperGrade);
         }
-      });
-    }
+      } else {
+        paperDetails[paper] = { score: "—", grade: "—" };
+      }
+    });
 
     // Subject grade:
     // - Subsidiary: D1–C6 on every paper = 1 point, otherwise 0.
@@ -96,8 +97,8 @@ export default function ALevelReportBuilder() {
       grade = result.grade;
       points = result.points;
       comment = result.comment;
-    } else if (config) {
-      const subjectType = (config.papers?.length ?? 0) >= 3 ? 'three-paper' : 'two-paper';
+    } else if (papers.length > 0) {
+      const subjectType = papers.length >= 3 ? 'three-paper' : 'two-paper';
       const result = calculateUACESubjectGrade(paperGrades, subjectType);
       grade = result.grade;
       points = result.points;
@@ -124,7 +125,7 @@ export default function ALevelReportBuilder() {
       : currentStream.subjects;
 
     return subjectsForReport.map((subEntry) => {
-      const result = computeSubjectResult(subEntry.name, selectedStudent.id);
+      const result = computeSubjectResult(subEntry.name, subEntry.papers, selectedStudent.id);
       return {
         subject: subEntry.name,
         paperDetails: result.paperDetails,
@@ -151,7 +152,7 @@ export default function ALevelReportBuilder() {
       const subjectsForStudent = assignedNames.size > 0
         ? currentStream.subjects.filter((sub) => assignedNames.has(sub.name))
         : currentStream.subjects;
-      const points = subjectsForStudent.reduce((sum, sub) => sum + computeSubjectResult(sub.name, s.id).points, 0);
+      const points = subjectsForStudent.reduce((sum, sub) => sum + computeSubjectResult(sub.name, sub.papers, s.id).points, 0);
       return { id: s.id, points };
     });
 
