@@ -16,9 +16,10 @@ export const ALEVEL_SUBSIDIARY_SUBJECTS = [ALEVEL_SUBSIDIARY_COMPULSORY, ...ALEV
 export const ALEVEL_SUBJECTS_CONFIG: Record<string, { papers: string[], type: 'principal' | 'subsidiary' }> = {
   // Principal Subjects (Typical combinations: PCM, BCM, HEG, MEG, etc.)
   'Mathematics': { papers: ['P1', 'P2'], type: 'principal' },
-  'Physics': { papers: ['P1', 'P2', 'P3'], type: 'principal' },
-  'Chemistry': { papers: ['P1', 'P2', 'P3'], type: 'principal' },
-  'Biology': { papers: ['P1', 'P2', 'P3'], type: 'principal' },
+  // Sciences are examined in two papers.
+  'Physics': { papers: ['P1', 'P2'], type: 'principal' },
+  'Chemistry': { papers: ['P1', 'P2'], type: 'principal' },
+  'Biology': { papers: ['P1', 'P2'], type: 'principal' },
   'Economics': { papers: ['P1', 'P2'], type: 'principal' },
   'Geography': { papers: ['P1', 'P2'], type: 'principal' },
   'History': { papers: ['P1', 'P2'], type: 'principal' }, // Often P1, P2, P3 or P4
@@ -26,7 +27,7 @@ export const ALEVEL_SUBJECTS_CONFIG: Record<string, { papers: string[], type: 'p
   'Christian Religious Education': { papers: ['P1', 'P2'], type: 'principal' },
   'Islamic Religious Education': { papers: ['P1', 'P2'], type: 'principal' },
   'Art': { papers: ['P1', 'P2', 'P3', 'P4'], type: 'principal' },
-  'Agriculture': { papers: ['P1', 'P2', 'P3'], type: 'principal' },
+  'Agriculture': { papers: ['P1', 'P2'], type: 'principal' },
   'Entrepreneurship Education': { papers: ['P1', 'P2'], type: 'principal' },
   'Luganda': { papers: ['P1', 'P2'], type: 'principal' },
   

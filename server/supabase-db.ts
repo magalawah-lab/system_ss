@@ -348,20 +348,39 @@ function structuralFingerprint(classes: unknown, academicYears: unknown): string
 // fingerprint against the one stored by the last sync and returns without
 // touching the blob when they match - the normal case for a mark save.
 //
-// Failures are logged and swallowed deliberately. In Release 1 the blob is still
-// the source of truth and nothing reads the relational tables yet, so a sync that
-// fails must not turn a save that succeeded into an error the teacher sees. The
+// A failure is still logged and still swallowed - in Release 1 the blob is the
+// source of truth and a sync that fails must not turn a save that succeeded into
+// an error the teacher sees - but it is no longer silent. The caller is told,
+// which is what lets POST /api/classes warn that the mirror is behind and lets a
+// mark write that hits an unmapped id repair the structure and try again. The
 // fingerprint is only stored when the seed itself succeeds, so the next save
 // retries a sync that failed rather than skipping it.
-async function syncRelationalStructure(state: State): Promise<void> {
+//
+// Returns whether the mirror holds the structure this state describes. `true`
+// also covers "there was nothing to do", the normal case for a mark save: the
+// fingerprint matched, so the RPC returned without touching anything.
+async function syncRelationalStructure(state: State): Promise<boolean> {
   try {
     const fingerprint = structuralFingerprint(state.classes, state.academic_years);
     const { error } = await getSupabaseAdmin()
       .rpc('sync_relational_structure', { p_fingerprint: fingerprint });
     if (error) throw new Error(error.message);
+    return true;
   } catch (error) {
     console.error('Relational structure sync failed (the save itself succeeded):', error);
+    return false;
   }
+}
+
+// Re-materialise the structure from the blob as it stands now, and say whether it
+// worked. This is the repair the mark write reaches for when a batch names a
+// student or assessment that has no row: the usual cause is a structural save
+// whose sync failed, and because that failure left the fingerprint unstored, the
+// RPC below does the work rather than skipping it. Nothing is forced - if the
+// fingerprint already matches, the RPC returns at once and the caller learns that
+// the ids really are unknown.
+export async function resyncRelationalStructure(): Promise<boolean> {
+  return syncRelationalStructure(await readState());
 }
 
 // `expectedRevision` is the revision the caller built its payload from. It is
@@ -372,7 +391,17 @@ async function syncRelationalStructure(state: State): Promise<void> {
 // silently. Callers that omit it (seedDefaults, restoreBackup) get the old
 // read-then-write behaviour, which is correct for them because they are the
 // ones reading and deciding what the new state is.
-async function writeState(state: State, expectedRevision?: number): Promise<State> {
+//
+// What a blob write produced: the state as it is now stored, and whether the
+// relational mirror took the same change. The two outcomes are independent - the
+// blob save can commit while the mirror stays behind - so a caller that has to
+// report on the mirror (POST /api/classes) is handed both.
+type WriteResult = {
+  state: State;
+  mirrorInSync: boolean;
+};
+
+async function writeState(state: State, expectedRevision?: number): Promise<WriteResult> {
   const nextRevision = state.revision + 1;
   const payload = {
     ...state,
@@ -410,8 +439,8 @@ async function writeState(state: State, expectedRevision?: number): Promise<Stat
         .select('id, revision')
         .single();
       if (!insertError) {
-        await syncRelationalStructure(payload);
-        return payload;
+        const mirrorInSync = await syncRelationalStructure(payload);
+        return { state: payload, mirrorInSync };
       }
     }
     const message = error.code === 'PGRST116'
@@ -423,8 +452,8 @@ async function writeState(state: State, expectedRevision?: number): Promise<Stat
   // place every writer funnels through, so no individual caller has to remember
   // to sync. It runs after the write has committed and it decides for itself
   // whether anything structural changed.
-  await syncRelationalStructure(payload);
-  return payload;
+  const mirrorInSync = await syncRelationalStructure(payload);
+  return { state: payload, mirrorInSync };
 }
 
 export async function seedDefaults(): Promise<void> {
@@ -548,13 +577,21 @@ export async function serializeClasses(): Promise<any[]> {
 // Writes the whole classes array back to the blob. `expectedRevision` is the
 // revision the caller's copy came from; pass it and a save built on a stale copy
 // is rejected instead of overwriting newer work. Returns the revision the row
-// now holds so the caller can base its next save on it.
-export async function upsertClasses(classes: any[], force = false, expectedRevision?: number): Promise<number> {
+// now holds so the caller can base its next save on it, and whether the
+// relational mirror took the same change - the save succeeds either way, so a
+// caller that wants to warn about the mirror has to be told separately.
+export type ClassesWriteResult = {
+  revision: number;
+  mirrorInSync: boolean;
+};
+
+export async function upsertClasses(classes: any[], force = false, expectedRevision?: number): Promise<ClassesWriteResult> {
   const state = await readState();
   const next = Array.isArray(classes) ? classes : [];
-  if (!force && next.length === 0 && state.classes.length > 0) return state.revision;
-  const saved = await writeState({ ...state, classes: next }, expectedRevision);
-  return saved.revision;
+  // Nothing was written, so nothing can have left the mirror behind.
+  if (!force && next.length === 0 && state.classes.length > 0) return { revision: state.revision, mirrorInSync: true };
+  const { state: saved, mirrorInSync } = await writeState({ ...state, classes: next }, expectedRevision);
+  return { revision: saved.revision, mirrorInSync };
 }
 
 export async function getTeachers(): Promise<any[]> {
@@ -568,7 +605,7 @@ export async function getTeachers(): Promise<any[]> {
 // meaning "someone else changed this", not "you changed something else".
 export async function replaceTeachers(teachers: any[]): Promise<number> {
   const state = await readState();
-  const saved = await writeState({ ...state, teachers: Array.isArray(teachers) ? teachers : [] });
+  const { state: saved } = await writeState({ ...state, teachers: Array.isArray(teachers) ? teachers : [] });
   return saved.revision;
 }
 
@@ -578,7 +615,7 @@ export async function getCatalog(): Promise<Record<string, SubjectCategory>> {
 
 export async function replaceCatalog(catalog: Record<string, SubjectCategory>): Promise<number> {
   const state = await readState();
-  const saved = await writeState({ ...state, catalog: catalog && typeof catalog === 'object' ? catalog : {} });
+  const { state: saved } = await writeState({ ...state, catalog: catalog && typeof catalog === 'object' ? catalog : {} });
   return saved.revision;
 }
 
@@ -588,7 +625,7 @@ export async function getAcademicYears(): Promise<any[]> {
 
 export async function saveAcademicYears(years: any[]): Promise<number> {
   const state = await readState();
-  const saved = await writeState({ ...state, academic_years: Array.isArray(years) ? years : [] });
+  const { state: saved } = await writeState({ ...state, academic_years: Array.isArray(years) ? years : [] });
   return saved.revision;
 }
 
@@ -606,7 +643,7 @@ export async function getCurrentTermId(): Promise<string> {
 export async function setCurrentAcademicYearId(id: string): Promise<number> {
   const state = await readState();
   const academicYears = state.academic_years.map((year: any) => ({ ...year, isActive: year.id === id }));
-  const saved = await writeState({ ...state, academic_years: academicYears, current_academic_year_id: id });
+  const { state: saved } = await writeState({ ...state, academic_years: academicYears, current_academic_year_id: id });
   return saved.revision;
 }
 
@@ -616,7 +653,7 @@ export async function setCurrentTermId(id: string): Promise<number> {
     ...year,
     terms: (year.terms || []).map((term: any) => ({ ...term, isActive: term.id === id })),
   }));
-  const saved = await writeState({ ...state, academic_years: academicYears, current_term_id: id });
+  const { state: saved } = await writeState({ ...state, academic_years: academicYears, current_term_id: id });
   return saved.revision;
 }
 
@@ -695,7 +732,7 @@ export async function updateStudentSubjects(studentId: string, subjects: string[
       )),
     })),
   }));
-  const saved = await writeState({ ...state, classes });
+  const { state: saved } = await writeState({ ...state, classes });
   return saved.revision;
 }
 
@@ -723,7 +760,7 @@ export async function updateTeacherAssignment(className: string, streamName: str
     };
   });
   if (!found) throw new Error('Class stream not found');
-  const saved = await writeState({ ...state, classes });
+  const { state: saved } = await writeState({ ...state, classes });
   return saved.revision;
 }
 

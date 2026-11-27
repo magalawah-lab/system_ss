@@ -34,12 +34,19 @@ export async function POST(request: Request) {
     // The caller's revision is the guard: it names the version of the school its
     // classes were edited from. A save that names an older one is refused rather
     // than allowed to overwrite whatever was written in the meantime.
-    const revision = await upsertClasses(classes, false, expectedRevision);
+    const { revision, mirrorInSync } = await upsertClasses(classes, false, expectedRevision);
     // Do not re-read the full state here. The caller already holds the exact
     // payload it just sent, and an extra read of the whole blob doubles the
     // disk IO of every save. The revision is the one exception: the caller needs
     // it to be able to save again.
-    return NextResponse.json({ success: true, revision }, { status: 200 });
+    //
+    // `mirrorInSync` is not part of the success: the blob is the source of truth
+    // and the save has committed, so this is still a 200. It says the relational
+    // tables did not take the same change, which is worth warning about because
+    // marks for anything added in this save cannot be written until they do - and
+    // it is the only signal that failure would otherwise never produce, since
+    // writeState logs it and carries on by design.
+    return NextResponse.json({ success: true, revision, mirrorInSync }, { status: 200 });
   } catch (error) {
     console.error('Failed to upsert classes:', error);
     const message = error instanceof Error ? error.message : String(error);

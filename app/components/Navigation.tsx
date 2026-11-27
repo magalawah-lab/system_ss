@@ -23,7 +23,7 @@ const Icons = {
 
 export default function Navigation() {
   const { isAuthenticated, currentUser, isAdmin } = useAuth();
-  const { classes, isSaving, syncError, hasUnsavedChanges, saveChanges } = useSchoolData();
+  const { classes, isSaving, syncError, mirrorWarning, hasUnsavedChanges, saveChanges } = useSchoolData();
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -186,6 +186,14 @@ export default function Navigation() {
 
             {/* Save Button */}
             <div className="nav-item save-wrapper">
+              {/* The save went through but the relational tables did not take it.
+                  Shown beside the button rather than instead of it: this is not a
+                  failure, and the next save must still be reachable. */}
+              {mirrorWarning && (
+                <div className="save-status warning" title={mirrorWarning}>
+                  ⚠️ Mirror behind
+                </div>
+              )}
               {isSaving ? (
                 <div className="save-status">
                   <span className="save-spinner"></span>
@@ -512,6 +520,10 @@ export default function Navigation() {
 
         .save-status.error {
           color: #ef4444;
+        }
+
+        .save-status.warning {
+          color: #b45309;
         }
 
         .save-spinner {

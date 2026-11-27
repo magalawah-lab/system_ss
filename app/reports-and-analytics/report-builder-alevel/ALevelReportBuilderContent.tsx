@@ -15,6 +15,7 @@ export default function ALevelReportBuilder() {
   const [selectedStudentId, setSelectedStudentId] = useState<string>("");
   const [assessmentSelection, setAssessmentSelection] = useState<{ scope: string; ids: string[] } | null>(null);
   const [reportTitle, setReportTitle] = useState("UACE END OF TERM ASSESSMENT REPORT");
+  const [printPromptOpen, setPrintPromptOpen] = useState(false);
   
   // Filter only A-Level classes
   const aLevelClasses = useMemo(() => classes.filter(cls => cls.level === 'A'), [classes]);
@@ -173,21 +174,38 @@ export default function ALevelReportBuilder() {
     return { totalStudents, classAverage, position };
   }, [currentStream, selectedStudent, computeSubjectResult]);
 
+  // The A-Level class list is a filtered subset of every class, while the report
+  // routes index into the full list.
+  const actualClassIndex = currentClass ? classes.findIndex(c => c.name === currentClass.name) : -1;
+
+  const buildReportParams = () => new URLSearchParams({
+    classIndex: String(actualClassIndex),
+    streamIndex: String(selectedStreamIndex),
+    title: reportTitle,
+    academicYearId: currentAcademicYearId,
+    termId: currentTermId,
+    assessmentIds: selectedAssessmentIds.join(","),
+  });
+
   const handleGeneratePDF = () => {
     if (!canGenerate) return;
-    
-    const actualClassIndex = classes.findIndex(c => c.name === currentClass.name);
-    
-    const params = new URLSearchParams({
-      classIndex: String(actualClassIndex),
-      streamIndex: String(selectedStreamIndex),
-      studentId: selectedStudentId,
-      title: reportTitle,
-      academicYearId: currentAcademicYearId,
-      termId: currentTermId,
-      assessmentIds: selectedAssessmentIds.join(","),
-    });
+
+    const params = buildReportParams();
+    params.set("studentId", selectedStudentId);
     window.open(`/reports-and-analytics/report-builder-alevel/pdf?${params}`, "_blank");
+  };
+
+  const handlePrintCurrent = () => {
+    setPrintPromptOpen(false);
+    handleGeneratePDF();
+  };
+
+  const handlePrintAll = () => {
+    setPrintPromptOpen(false);
+
+    const params = buildReportParams();
+    params.set("mode", "all");
+    window.open(`/reports-and-analytics/report-builder-alevel/print?${params}`, "_blank");
   };
 
   return (
@@ -307,11 +325,11 @@ export default function ALevelReportBuilder() {
             </fieldset>
 
             <button
-              onClick={handleGeneratePDF}
-              disabled={!canGenerate}
-              className="w-full bg-blue-600 text-white p-3 rounded font-bold disabled:bg-gray-400 mt-4"
+              onClick={() => setPrintPromptOpen(true)}
+              disabled={!currentStream || students.length === 0}
+              className="w-full bg-green-600 text-white p-3 rounded font-bold disabled:bg-gray-400 mt-4"
             >
-              Generate A-Level Report
+              Print A-Level Reports
             </button>
           </div>
         </div>
@@ -341,7 +359,7 @@ export default function ALevelReportBuilder() {
                           {Object.entries(row.paperDetails).map(([paper, data]) => (
                             <div key={paper} className="flex gap-2 items-center">
                               <span className="font-medium">{paper}:</span>
-                              <span>{data.score}{data.score !== "—" ? "%" : ""}</span>
+                              <span>{data.score}</span>
                               <span className="text-gray-500">({data.grade})</span>
                             </div>
                           ))}
@@ -383,6 +401,53 @@ export default function ALevelReportBuilder() {
           )}
         </div>
       </div>
+
+      {/* Print Prompt */}
+      {printPromptOpen && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-lg shadow-lg p-6 max-w-sm w-full">
+            <h3 className="text-lg font-bold mb-4">Print Reports</h3>
+            <p className="text-gray-700 mb-6">
+              Choose what to print for <strong>{currentClass?.name} {currentStream?.name}</strong>:
+            </p>
+
+            <div className="space-y-3 mb-6">
+              <button
+                onClick={handlePrintCurrent}
+                disabled={!canGenerate}
+                className={`w-full px-4 py-3 rounded-md font-medium text-left transition-colors ${
+                  canGenerate
+                    ? "bg-blue-100 hover:bg-blue-200 text-blue-900 border-2 border-blue-500"
+                    : "bg-gray-100 text-gray-500 cursor-not-allowed"
+                }`}
+              >
+                <div className="font-bold">Current Report</div>
+                <div className="text-sm">Print report for {selectedStudent?.firstName}</div>
+              </button>
+
+              <button
+                onClick={handlePrintAll}
+                disabled={!currentStream || students.length === 0}
+                className={`w-full px-4 py-3 rounded-md font-medium text-left transition-colors ${
+                  currentStream && students.length > 0
+                    ? "bg-green-100 hover:bg-green-200 text-green-900 border-2 border-green-500"
+                    : "bg-gray-100 text-gray-500 cursor-not-allowed"
+                }`}
+              >
+                <div className="font-bold">All Reports</div>
+                <div className="text-sm">Print all {students.length} student reports</div>
+              </button>
+            </div>
+
+            <button
+              onClick={() => setPrintPromptOpen(false)}
+              className="w-full px-4 py-2 bg-gray-200 text-gray-700 hover:bg-gray-300 rounded-md font-medium transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

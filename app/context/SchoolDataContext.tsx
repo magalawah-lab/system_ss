@@ -67,12 +67,15 @@ function writeClassesBuffer(classes: unknown, revision: number) {
 // The higher of the two wins rather than the latest reply, because two writes
 // from this tab can answer out of order, and the reply to the older one names
 // the older revision.
-async function adoptRevision(response: Response, target: { current: number }): Promise<void> {
-  const payload = await response.json().catch(() => null);
+function adoptRevisionFromPayload(payload: unknown, target: { current: number }): void {
   const revision = payload && typeof payload === 'object' && !Array.isArray(payload)
     ? (payload as { revision?: unknown }).revision
     : undefined;
   if (typeof revision === 'number' && revision > target.current) target.current = revision;
+}
+
+async function adoptRevision(response: Response, target: { current: number }): Promise<void> {
+  adoptRevisionFromPayload(await response.json().catch(() => null), target);
 }
 
 export type SubjectCategory = 'compulsory' | 'optional';
@@ -367,6 +370,7 @@ type SchoolDataContextType = {
   importAssessmentsFromCSV: (classIndex: number, csvText: string) => { created: number; updated: number };
   isSaving: boolean;
   syncError: string | null;
+  mirrorWarning: string | null;
   hasUnsavedChanges: boolean;
   saveChanges: () => Promise<void>;
   academicYears: AcademicYear[];
@@ -492,6 +496,10 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
 
   const [isSaving, setIsSaving] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  // Set when a classes save succeeded but the relational mirror did not take the
+  // change. Deliberately separate from syncError: the save is committed, so this
+  // must not read as a failure or stop the polling that syncError stops.
+  const [mirrorWarning, setMirrorWarning] = useState<string | null>(null);
 
   // `scores` is separate from `classes` on purpose. A mark no longer changes
   // `classes`, because the classes save rewrites the whole ~900 KB
@@ -962,7 +970,26 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
       // moves the revision on and reports where it landed. Adopting it here is
       // what keeps the guard meaning "another session changed this" rather than
       // "this tab changed something else a moment ago".
-      await adoptRevision(response, classesRevision);
+      //
+      // The body is read once, because a Response can only be read once, and both
+      // things this needs come from the same payload.
+      const payload = await response.json().catch(() => null);
+      adoptRevisionFromPayload(payload, classesRevision);
+
+      // A classes save can commit while the relational mirror stays behind: the
+      // blob is the source of truth and the sync that follows it is allowed to
+      // fail without failing the save. That is a warning, not an error - the
+      // change is saved - but it has to be visible, because marks against a
+      // student or assessment added in that save cannot be written until the
+      // mirror catches up, and nothing else in the UI would say so.
+      if (category === 'classes') {
+        const mirrorInSync = payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? (payload as { mirrorInSync?: unknown }).mirrorInSync
+          : undefined;
+        setMirrorWarning(mirrorInSync === false
+          ? 'Saved, but the relational mirror did not take this change. Marks for anything added just now cannot be saved until it does; the next structural save retries it.'
+          : null);
+      }
 
       // The SWR cache mirrors what the endpoint answers with, so classes are
       // cached wrapped in their revision, the same shape GET returns.
@@ -2090,6 +2117,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     importAssessmentsFromCSV,
     isSaving,
     syncError,
+    mirrorWarning,
     hasUnsavedChanges,
     saveChanges,
     academicYears,
@@ -2129,6 +2157,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     importAssessmentsFromCSV,
     isSaving,
     syncError,
+    mirrorWarning,
     hasUnsavedChanges,
     saveChanges,
     academicYears,

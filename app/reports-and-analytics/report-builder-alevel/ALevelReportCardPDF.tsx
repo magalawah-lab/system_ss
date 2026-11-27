@@ -7,12 +7,21 @@ import { ALEVEL_SUBJECTS_CONFIG } from "../../context/alevelConfig";
 import { calculateFinalPaperScore, calculatePaperGrade, calculateUACESubjectGrade, calculateSubsidiaryGrade } from '../../utils/alevelGrades';
 
 
-export default function ALevelReportCardPDF() {
+type ALevelReportCardProps = {
+  // Overrides the studentId URL param. Used when a whole stream is printed from
+  // one page, where every card shares the same URL.
+  studentIdOverride?: string;
+  // The bulk print page fires window.print() once for the whole stream, so its
+  // cards must not each open a print dialog of their own.
+  autoPrint?: boolean;
+};
+
+export function ALevelReportCard({ studentIdOverride, autoPrint = true }: ALevelReportCardProps) {
   const [isHydrated, setIsHydrated] = useState(false);
   const search = useSearchParams();
   const classIndex = Number(search.get("classIndex")) || 0;
   const streamIndex = Number(search.get("streamIndex")) || 0;
-  const studentId = search.get("studentId") || "";
+  const studentId = studentIdOverride ?? search.get("studentId") ?? "";
   const title = search.get("title") || "UACE END OF TERM ASSESSMENT REPORT";
   const { classes, teachers, currentAcademicYearId, currentTermId, academicYears } = useSchoolData();
   const selectedAcademicYearId = search.get("academicYearId") || currentAcademicYearId;
@@ -37,11 +46,12 @@ export default function ALevelReportCardPDF() {
 
   useEffect(() => {
     setIsHydrated(true);
+    if (!autoPrint) return;
     const t = setTimeout(() => {
       window.print();
     }, 1000);
     return () => clearTimeout(t);
-  }, []);
+  }, [autoPrint]);
 
   function getTeacherInitials(teacherId?: string): string {
     if (!teacherId) return "";
@@ -243,7 +253,7 @@ export default function ALevelReportCardPDF() {
           <tr>
             <th className="col-subject">SUBJECT</th>
             <th className="col-paper">PAPER</th>
-            <th className="col-marks">FINAL PAPER SCORE (%)</th>
+            <th className="col-marks">FINAL PAPER SCORE</th>
             <th className="col-paper-grade">PAPER GRADE</th>
             <th className="col-subject-grade">SUBJECT GRADE</th>
             <th className="col-comment">COMMENT</th>
@@ -270,7 +280,7 @@ export default function ALevelReportCardPDF() {
                     </td>
                   )}
                   <td className="cell-paper-name">{paper}</td>
-                  <td className="cell-marks">{data.score}{data.score !== '—' ? '%' : ''}</td>
+                  <td className="cell-marks">{data.score}</td>
                   <td className="cell-paper-grade">{data.grade}</td>
                   {showSubjectGrade && (
                     <td className="cell-subject-grade" rowSpan={rowSpan}>
@@ -649,4 +659,8 @@ export default function ALevelReportCardPDF() {
       `}</style>
     </div>
   );
+}
+
+export default function ALevelReportCardPDF() {
+  return <ALevelReportCard />;
 }
