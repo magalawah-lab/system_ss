@@ -370,7 +370,10 @@ type SchoolDataContextType = {
   importAssessmentsFromCSV: (classIndex: number, csvText: string) => { created: number; updated: number };
   isSaving: boolean;
   syncError: string | null;
-  mirrorWarning: string | null;
+  // Set when a classes save committed only part of what it was given, because
+  // another session had changed one of the entities it tried to write. Names what
+  // could not be written, so the user can reload and retry those edits.
+  saveWarning: string | null;
   hasUnsavedChanges: boolean;
   saveChanges: () => Promise<void>;
   academicYears: AcademicYear[];
@@ -496,10 +499,10 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
 
   const [isSaving, setIsSaving] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
-  // Set when a classes save succeeded but the relational mirror did not take the
-  // change. Deliberately separate from syncError: the save is committed, so this
-  // must not read as a failure or stop the polling that syncError stops.
-  const [mirrorWarning, setMirrorWarning] = useState<string | null>(null);
+  // Set when a classes save committed only part of what it was given. Deliberately
+  // separate from syncError: what did save is committed, so this must not read as
+  // a failure or stop the polling that syncError stops.
+  const [saveWarning, setSaveWarning] = useState<string | null>(null);
 
   // `scores` is separate from `classes` on purpose. A mark no longer changes
   // `classes`, because the classes save rewrites the whole ~900 KB
@@ -976,18 +979,18 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
       const payload = await response.json().catch(() => null);
       adoptRevisionFromPayload(payload, classesRevision);
 
-      // A classes save can commit while the relational mirror stays behind: the
-      // blob is the source of truth and the sync that follows it is allowed to
-      // fail without failing the save. That is a warning, not an error - the
-      // change is saved - but it has to be visible, because marks against a
-      // student or assessment added in that save cannot be written until the
-      // mirror catches up, and nothing else in the UI would say so.
+      // A classes save can commit only part of what it was given. The structure is
+      // written entity by entity, and an entity another session changed since this
+      // tab loaded is left alone rather than overwritten, so the save reports back
+      // the ones it could not write. That has to be said out loud: everything else
+      // in the save did commit, so staying silent here would look like the whole
+      // change landed, and the user would have no reason to reload and retry.
       if (category === 'classes') {
-        const mirrorInSync = payload && typeof payload === 'object' && !Array.isArray(payload)
-          ? (payload as { mirrorInSync?: unknown }).mirrorInSync
+        const conflicts = payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? (payload as { conflicts?: unknown }).conflicts
           : undefined;
-        setMirrorWarning(mirrorInSync === false
-          ? 'Saved, but the relational mirror did not take this change. Marks for anything added just now cannot be saved until it does; the next structural save retries it.'
+        setSaveWarning(Array.isArray(conflicts) && conflicts.length > 0
+          ? `Saved, except for ${conflicts.join('; ')}, which changed in another session. Reload the page to get the other change, then make those edits again. Marks for anything that was not saved will be refused until then.`
           : null);
       }
 
@@ -1060,8 +1063,9 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
               ? String((payload as { error?: unknown }).error)
               : `HTTP ${response.status}`;
             // A 409 means some mark's student or assessment has no row to attach
-            // to yet. Retrying is right - it resolves once the structural sync
-            // has run - but it is worth seeing in the console.
+            // to yet: the structural save that creates it has not landed, or was
+            // refused as a conflict. Retrying is right - it resolves once that
+            // save goes through - but it is worth seeing in the console.
             throw new Error(message);
           }
         } catch (error) {
@@ -2117,7 +2121,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     importAssessmentsFromCSV,
     isSaving,
     syncError,
-    mirrorWarning,
+    saveWarning,
     hasUnsavedChanges,
     saveChanges,
     academicYears,
@@ -2157,7 +2161,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     importAssessmentsFromCSV,
     isSaving,
     syncError,
-    mirrorWarning,
+    saveWarning,
     hasUnsavedChanges,
     saveChanges,
     academicYears,

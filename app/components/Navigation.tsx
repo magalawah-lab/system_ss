@@ -23,7 +23,7 @@ const Icons = {
 
 export default function Navigation() {
   const { isAuthenticated, currentUser, isAdmin } = useAuth();
-  const { classes, isSaving, syncError, mirrorWarning, hasUnsavedChanges, saveChanges } = useSchoolData();
+  const { classes, isSaving, syncError, saveWarning, hasUnsavedChanges, saveChanges } = useSchoolData();
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -186,12 +186,13 @@ export default function Navigation() {
 
             {/* Save Button */}
             <div className="nav-item save-wrapper">
-              {/* The save went through but the relational tables did not take it.
-                  Shown beside the button rather than instead of it: this is not a
-                  failure, and the next save must still be reachable. */}
-              {mirrorWarning && (
-                <div className="save-status warning" title={mirrorWarning}>
-                  ⚠️ Mirror behind
+              {/* Part of the save went through and part of it did not, because
+                  another session changed those entities first. Shown beside the
+                  button rather than instead of it: what did save is committed,
+                  and the next save must still be reachable. */}
+              {saveWarning && (
+                <div className="save-status warning" title={saveWarning}>
+                  ⚠️ Partly saved
                 </div>
               )}
               {isSaving ? (

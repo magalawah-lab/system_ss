@@ -31,22 +31,21 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Expected { revision, classes }' }, { status: 400 });
     }
 
-    // The caller's revision is the guard: it names the version of the school its
-    // classes were edited from. A save that names an older one is refused rather
-    // than allowed to overwrite whatever was written in the meantime.
-    const { revision, mirrorInSync } = await upsertClasses(classes, false, expectedRevision);
+    // The caller's revision is the guard, but only as a starting point: the write
+    // itself is a diff against the rows as they are, and each changed row carries
+    // its own revision check. A row that moved since this tab loaded is left
+    // alone and named in `conflicts`.
+    const { revision, conflicts } = await upsertClasses(classes, false, expectedRevision);
     // Do not re-read the full state here. The caller already holds the exact
-    // payload it just sent, and an extra read of the whole blob doubles the
-    // disk IO of every save. The revision is the one exception: the caller needs
-    // it to be able to save again.
+    // payload it just sent, and an extra read of the structure doubles the disk
+    // IO of every save. The revision is the one exception: the caller needs it to
+    // be able to save again.
     //
-    // `mirrorInSync` is not part of the success: the blob is the source of truth
-    // and the save has committed, so this is still a 200. It says the relational
-    // tables did not take the same change, which is worth warning about because
-    // marks for anything added in this save cannot be written until they do - and
-    // it is the only signal that failure would otherwise never produce, since
-    // writeState logs it and carries on by design.
-    return NextResponse.json({ success: true, revision, mirrorInSync }, { status: 200 });
+    // `conflicts` being non-empty is not a failed save. The entities that did not
+    // conflict are committed, so this stays a 200 and the caller reports which
+    // entities it could not write - refusing the whole save would throw away the
+    // work that succeeded alongside the work that did not.
+    return NextResponse.json({ success: true, revision, conflicts }, { status: 200 });
   } catch (error) {
     console.error('Failed to upsert classes:', error);
     const message = error instanceof Error ? error.message : String(error);

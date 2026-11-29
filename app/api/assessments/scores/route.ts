@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { upsertAssessmentScores, resyncRelationalStructure, type ScoreMark } from '../../../../server/supabase-db';
+import { upsertAssessmentScores, type ScoreMark } from '../../../../server/supabase-db';
 
 // Release 2's mark endpoint. Accepts a batch and writes one row per mark into
 // public.scores.
@@ -45,29 +45,22 @@ export async function POST(request: Request) {
       });
     }
 
-    let report = await upsertAssessmentScores(marks);
+    const report = await upsertAssessmentScores(marks);
 
-    // A mark whose student or assessment has no relational row cannot be written
-    // without creating an orphan no read path would ever see, so the database
-    // leaves it out and names it here. The usual cause is a student or
-    // assessment created since the last structural sync, whose sync did not land:
-    // writeState logs that failure and lets the save succeed, so nothing else
-    // would repair it until the next structural save.
+    // A mark whose student or assessment has no row cannot be written without
+    // creating an orphan no read path would ever see, so the database leaves it
+    // out and names it here. The usual cause is timing rather than corruption:
+    // the assessment or student was added in this tab and its structural save is
+    // still in flight, or it conflicted with another tab's edit and was not
+    // written at all. There is nothing to repair from here - the structure has
+    // exactly one home now, and re-materialising it from a stale copy would undo
+    // whatever the other tab saved.
     //
-    // So repair it here, once. The sync re-materialises the structure from the
-    // blob as it stands, and the batch is then tried once more. There is no loop:
-    // a second unmapped result means the ids really are unknown, and a sync that
-    // does not work is not retried either - both fall through to the 409 below.
-    // Marks that did resolve were already committed by the first attempt, and the
-    // second attempt writes the same rows to the same ids.
-    if (report.unmappedStudents.length > 0 || report.unmappedAssessments.length > 0) {
-      const resynced = await resyncRelationalStructure();
-      if (resynced) report = await upsertAssessmentScores(marks);
-    }
-
-    // Still unmapped is not a success, and it is not a transient failure either.
-    // Reported as 409 so the client keeps the batch queued and it cannot pass
-    // silently. Marks that did resolve are already committed.
+    // So it is reported rather than retried: a 409 keeps the batch queued on the
+    // client and surfaces it, instead of a silent success with marks missing.
+    // Marks that did resolve are already committed; the retry writes the same
+    // rows to the same ids, so re-sending the batch after the structure save
+    // lands is safe.
     if (report.unmappedStudents.length > 0 || report.unmappedAssessments.length > 0) {
       return NextResponse.json(
         { ...report, error: 'Some marks have no matching student or assessment row' },
