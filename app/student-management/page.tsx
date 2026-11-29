@@ -5,12 +5,29 @@ import Link from "next/link";
 import ContextMenu from "../components/ContextMenu";
 import IconTrash from "../components/IconTrash";
 import ProtectedRoute from "../components/ProtectedRoute";
-import { useIsClassTeacher, useSchoolData } from "../context/SchoolDataContext";
+import { useIsClassTeacher, useSchoolData, useScopedStudents } from "../context/SchoolDataContext";
 import { useAuth } from "../context/SupabaseAuthContext";
 import { ALEVEL_SUBSIDIARY_COMPULSORY, ALEVEL_SUBSIDIARY_CHOICES, ALEVEL_SUBSIDIARY_SUBJECTS } from "../context/alevelConfig";
 import { isSubjectOptional } from "../utils/studentSubjects";
 
+function readQuery(name: string): string | null {
+  if (typeof window === 'undefined') return null;
+  const value = new URLSearchParams(window.location.search).get(name);
+  return value ? decodeURIComponent(value) : null;
+}
+
 export default function StudentManagement() {
+  // The scope is declared out here, above ProtectedRoute, and not only in the
+  // page content below. ProtectedRoute shows a loading screen until the session
+  // is known, so a declaration made in there arrives long after the provider has
+  // read the whole school - and reading the whole school is the thing this page
+  // exists not to do. The URL is the only class name available this early, and it
+  // is the class the page opens on; the content declares again once it knows
+  // which class is on screen, and this first answer is dropped if it agrees.
+  const levelQuery = readQuery('level');
+  const classQuery = readQuery('class');
+  useScopedStudents(levelQuery === 'A' || levelQuery === 'O' ? levelQuery : null, classQuery);
+
   return (
     <ProtectedRoute>
       <StudentManagementContent />
@@ -19,7 +36,7 @@ export default function StudentManagement() {
 }
 
 function StudentManagementContent() {
-  const { classes, addStudentToStream, editStudentInStream, removeStudentFromStream, importStudentsToStream, catalog } = useSchoolData();
+  const { classes, addStudentToStream, editStudentInStream, removeStudentFromStream, importStudentsToStream, catalog, isHydrated } = useSchoolData();
   const { isAdmin } = useAuth();
 
   const [level, setLevel] = useState<"O" | "A">('O');
@@ -65,6 +82,17 @@ function StudentManagementContent() {
 
   const currentClass = classesForLevel[selectedClassIndex];
   const currentStream = currentClass?.streams.find((s) => s.name === selectedStream);
+
+  // Read the school without its students, and this class's students back.
+  //
+  // The name is the URL's until the school has been read: until then the only
+  // class list this page has is the placeholder it was initialised with, so the
+  // URL is the one class name it actually holds. Afterwards it is the class on
+  // screen, so switching class or level in the controls above reads the students
+  // of the class being looked at, and the students of every other class stay
+  // undownloaded.
+  const requestedClassName = classNameQuery ? decodeURIComponent(classNameQuery) : null;
+  useScopedStudents(level, isHydrated ? currentClass?.name ?? null : requestedClassName);
 
   const catalogSubjects = Object.keys(catalog).filter(key => !key.startsWith('O:') && !key.startsWith('A:')).sort();
   const availableOptionalSubjects = (currentStream?.subjects || [])

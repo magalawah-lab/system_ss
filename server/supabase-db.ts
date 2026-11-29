@@ -169,10 +169,37 @@ async function readStructureSnapshot(): Promise<StructureSnapshot> {
 // exactly this: the seeded schema could only hold a UUID teacher or a UUID year,
 // and the browser uses neither. A row that has no ref (the blob never carried
 // one) falls back to whatever the row does have rather than dropping the value.
+//
+// `includeStudents: false` is the scoped read a page opts into when it only
+// needs one class's students (which it then fetches on its own - see
+// class_students()). The students block is ~0.80 MB of the ~1.4 MB a full read
+// costs, and it is 1800 people the dashboard counts and the report pages look
+// one of up; a page showing one class does not need them.
+//
+// Those classes are then marked `studentsLoaded: false`, and that mark is what
+// keeps the read honest: the write path only infers "this student is gone" from
+// a class whose student list was actually sent. Without it, saving anything
+// from a page holding an empty list would delete every student in the school.
 // ---------------------------------------------------------------------------
-function buildClasses(snapshot: StructureSnapshot): any[] {
+// One student row as the browser holds it. `blob_id` is the id the browser gave
+// the student, and it is what a mark is attached to later, so it is the id that
+// has to come back out.
+function toStudent(row: Row) {
+  return {
+    id: row.blob_id || row.id,
+    studentID: row.student_id || '',
+    firstName: row.first_name || '',
+    secondName: row.second_name || '',
+    otherNames: row.other_names || '',
+    gender: row.gender === 'Female' ? 'Female' : 'Male',
+    subjects: Array.isArray(row.subjects) ? row.subjects : [],
+    optionalSubjects: Array.isArray(row.optional_subjects) ? row.optional_subjects : [],
+  };
+}
+
+function buildClasses(snapshot: StructureSnapshot, includeStudents = true): any[] {
   const subjectsById = indexById(snapshot.subjects);
-  const studentsByStream = groupBy(snapshot.students, 'stream_id');
+  const studentsByStream = includeStudents ? groupBy(snapshot.students, 'stream_id') : new Map<string, Row[]>();
   const linksByStream = groupBy(snapshot.stream_subjects, 'stream_id');
   const streamsByClass = groupBy(snapshot.streams, 'class_id');
   const assessmentsByClass = groupBy(snapshot.assessments, 'class_id');
@@ -194,16 +221,7 @@ function buildClasses(snapshot: StructureSnapshot): any[] {
         });
       });
 
-      const students = (studentsByStream.get(String(stream.id)) || []).map((student) => ({
-        id: student.blob_id || student.id,
-        studentID: student.student_id || '',
-        firstName: student.first_name || '',
-        secondName: student.second_name || '',
-        otherNames: student.other_names || '',
-        gender: student.gender === 'Female' ? 'Female' : 'Male',
-        subjects: Array.isArray(student.subjects) ? student.subjects : [],
-        optionalSubjects: Array.isArray(student.optional_subjects) ? student.optional_subjects : [],
-      }));
+      const students = (studentsByStream.get(String(stream.id)) || []).map(toStudent);
 
       return {
         name: stream.name,
@@ -230,6 +248,10 @@ function buildClasses(snapshot: StructureSnapshot): any[] {
       level: classRow.level === 'A' ? 'A' : 'O',
       streams,
       assessments,
+      // Absent means "these students are all of them". `false` means the lists
+      // above are empty because this read did not fetch them, which is a
+      // different statement, and the only one a save may not act on.
+      ...(includeStudents ? {} : { studentsLoaded: false }),
     };
   });
 }
@@ -309,13 +331,91 @@ function applyScoresOverlay(classes: any[], overlay: ScoresOverlay): any[] {
 // The revision is returned with the classes so the browser can name the copy it
 // built its edits from and send that back on the next save. Without it a client
 // has no way to tell the server which version of the school it is editing.
-export async function serializeClassesWithRevision(): Promise<{ revision: number; classes: unknown[] }> {
+export async function serializeClassesWithRevision(options?: { includeStudents?: boolean }): Promise<{ revision: number; classes: unknown[] }> {
   const [snapshot, overlay] = await Promise.all([readStructureSnapshot(), readScoresOverlay()]);
-  return { revision: snapshot.revision, classes: applyScoresOverlay(buildClasses(snapshot), overlay) };
+  return {
+    revision: snapshot.revision,
+    classes: applyScoresOverlay(buildClasses(snapshot, options?.includeStudents !== false), overlay),
+  };
 }
 
 export async function serializeClasses(): Promise<any[]> {
   return (await serializeClassesWithRevision()).classes;
+}
+
+// One class's students, by the names the browser knows it by.
+//
+// A class has no id in the browser contract - the page reaches it by (level,
+// name) out of the class list it holds, and a name is only unique within a
+// level - so those two are the key here as well.
+//
+// This is the other half of a scoped read: the page holds the school without
+// any students and asks for the one class it is showing. That is ~27 KB instead
+// of the ~0.80 MB the whole students block costs, and it is re-fetched per
+// class the page moves to rather than as part of the structure.
+export async function getClassStudents(
+  level: string,
+  className: string,
+  streamName?: string
+): Promise<Record<string, any[]>> {
+  const { data, error } = await getSupabaseAdmin().rpc('class_students', {
+    p_level: level,
+    p_class: className,
+    p_stream: streamName ?? null,
+  });
+  if (error) throw new Error(`Student read failed: ${error.message}`);
+
+  const value = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  const byStream: Record<string, any[]> = {};
+  Object.entries(value).forEach(([stream, rows]) => {
+    byStream[stream] = Array.isArray(rows) ? rows.map(toStudent) : [];
+  });
+  return byStream;
+}
+
+// The header search, served from the rows.
+//
+// It used to be a filter over every student the tab was holding, which only
+// worked while every tab held all 1800 of them. That is the assumption the
+// scoped read gives up, so the search has to ask the database instead.
+export async function searchStudents(query: string, limit = 10): Promise<any[]> {
+  const { data, error } = await getSupabaseAdmin().rpc('search_students', {
+    p_query: query,
+    p_limit: limit,
+  });
+  if (error) throw new Error(`Student search failed: ${error.message}`);
+  return Array.isArray(data) ? data : [];
+}
+
+// The two counters, and nothing else.
+//
+// The browser cannot usefully poll the school itself: one read is ~1.4 MB, so a
+// tab polling it every five minutes spends ~17 MB an hour to be told nothing has
+// changed, which is what a 40-teacher school turns into ~114 GB a month. This is
+// ~120 bytes and two primary-key lookups, so the poll can be frequent and cheap
+// and the expensive read can happen only when a counter actually moves.
+//
+// Both are reported because they move independently - a structural save moves
+// `structure`, a teacher or catalog save moves `blob` - and a client told about
+// only one of them would never notice the other.
+//
+// `structure` is null before migration 008 has run. That is returned as null
+// rather than 0 so the caller can tell "no counter yet" from "revision zero".
+export type Revisions = { structure: number | null; blob: number | null };
+
+export async function getRevisions(): Promise<Revisions> {
+  const { data, error } = await getSupabaseAdmin().rpc('school_revisions');
+  if (error) throw new Error(`Revision read failed: ${error.message}`);
+
+  const value = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  const counter = (raw: unknown): number | null => {
+    // Null has to be checked before the conversion: Number(null) is 0, which
+    // would report "no counter yet" as the revision zero.
+    if (raw === null || raw === undefined) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  return { structure: counter(value.structure), blob: counter(value.blob) };
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +467,14 @@ function planStructureWrite(snapshot: StructureSnapshot, classes: any[]): Struct
   const assessmentByBlobId = new Map<string, Row>();
   snapshot.assessments.forEach((row) => { if (row.blob_id) assessmentByBlobId.set(String(row.blob_id), row); });
 
+  // Classes whose student lists this payload is not the whole story for. A
+  // class read without its students says so (studentsLoaded: false), and the
+  // delete step below leaves those students alone: "not in the list I was sent"
+  // is not the same as "deleted" when the list was never sent. Nothing else
+  // changes - a class that was removed from the payload, or a stream removed
+  // from a class that did carry its students, still takes them with it.
+  const incompleteClassIds = new Set<string>();
+
   // For the subject-rename check at the end: what each stream's subject list
   // looks like now, and what this payload says it should look like.
   const storedNamesByStream = new Map<string, string[]>();
@@ -386,6 +494,7 @@ function planStructureWrite(snapshot: StructureSnapshot, classes: any[]): Struct
 
     rows.classes.push({ id: classId, name, level, position: rows.classes.length });
     labels.set(classId, `class "${name}"`);
+    if (classItem.studentsLoaded === false) incompleteClassIds.add(classId);
 
     (Array.isArray(classItem.streams) ? classItem.streams : []).forEach((stream: any, streamIndex: number) => {
       if (!stream || typeof stream !== 'object') return;
@@ -536,6 +645,20 @@ function planStructureWrite(snapshot: StructureSnapshot, classes: any[]): Struct
     });
     deletes[table] = Array.from(current[table].keys()).filter((id) => !wanted.has(id));
   });
+
+  // A student is only ever deleted as a consequence of a class list that did
+  // not contain them, so the students of a class whose list was read without
+  // them are kept. That is the whole of the guard: a student cannot be deleted
+  // on their own, and a class or stream that really was removed is in
+  // `incompleteClassIds` only if the payload said its students were missing -
+  // and a payload that does not carry the class at all never says that.
+  if (incompleteClassIds.size > 0) {
+    deletes.students = deletes.students.filter((id) => {
+      const student = currentStudents.get(id);
+      const stream = student ? currentStreams.get(String(student.stream_id)) : undefined;
+      return !stream || !incompleteClassIds.has(String(stream.class_id));
+    });
+  }
 
   const renames: StructurePlan['renames'] = [];
   const seenRenames = new Set<string>();
@@ -1110,13 +1233,6 @@ export async function restoreBackup(payload: any): Promise<void> {
   // what the backup does not have.
   await upsertClasses(classes, true);
   await restoreMarks(classes);
-}
-
-export async function getStudents(streamId?: string): Promise<any[]> {
-  const classes = await serializeClasses();
-  return classes.flatMap((cls: any) => (cls.streams || [])
-    .filter((stream: any) => !streamId || stream.name === streamId)
-    .flatMap((stream: any) => stream.students || []));
 }
 
 async function countScores(): Promise<number> {

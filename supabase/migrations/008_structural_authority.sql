@@ -40,6 +40,10 @@
 --   * Unique indexes on the keys the write path matches on, so a match is a
 --     fact rather than a hope, and a double insert fails loudly instead of
 --     creating a duplicate student.
+--   * public.school_revisions(), which returns the two counters and nothing
+--     else, so a browser can ask "has anything changed?" for ~120 bytes instead
+--     of paying ~1.4 MB to be told nothing did. It is what makes the read
+--     on-change instead of on-a-timer.
 --   * STEP 1b's columns: the four values the seeded relational schema cannot
 --     hold but the browser contract needs (teacher links as text, per-stream
 --     subject initials and category, and the academic year / term as the browser
@@ -617,17 +621,144 @@ as $fn$
   );
 $fn$;
 
+-- ---------------------------------------------------------------------------
+-- STEP 3e: the two counters, and nothing else.
+--
+-- This exists so a browser can ask "has anything changed?" without paying for
+-- the answer. structure_snapshot() plus assessment_scores_overlay() is about
+-- 1.4 MB today, and a tab that polls them every five minutes spends ~17 MB an
+-- hour to be told nothing changed. This is ~120 bytes and two primary-key
+-- lookups, so the poll can stay frequent and still cost nothing, and the big
+-- read only happens when a counter actually moves.
+--
+-- Both counters are returned together because they move independently: a
+-- structural save moves structure_state, while a teacher or catalog save moves
+-- school_state.revision. Reporting one and letting the client assume the other
+-- would leave teacher edits invisible to a tab that never re-reads.
+--
+-- `structure` is null when the counter row is missing (this file not run yet),
+-- which the client must read as "unknown", not as "revision zero".
+-- ---------------------------------------------------------------------------
+create or replace function public.school_revisions()
+returns jsonb
+language sql
+stable
+as $fn$
+  select jsonb_build_object(
+    'structure', (select revision from public.structure_state where id = 'default'),
+    'blob',      (select revision from public.school_state    where id = 'default')
+  );
+$fn$;
+
+-- ---------------------------------------------------------------------------
+-- STEP 3f: the students of one class, for a page that only needs that class.
+--
+-- The students block is ~0.80 MB of the ~0.96 MB structure, and it is 83% of
+-- what a tab downloads before it can draw anything: every teacher is sent all
+-- 1,800 students on every load, including the ones working in a single stream.
+-- A page that names the class it is working in can be sent that class instead -
+-- ~27 KB - and this is the read that does it.
+--
+-- The shape is the one STEP 3d returns, keyed by stream name, so the caller
+-- drops the result into the structure it already holds. The students are not
+-- copies conjured up for this function: same columns, same order, so what a
+-- scoped page sees is what a full read would have given it.
+--
+-- Keyed by (level, name) rather than by id because the browser has no class id:
+-- classes, streams and subjects are identified by name in its contract, and a
+-- class name is only unique within a level, which is why the level is part of
+-- the key. `p_stream` narrows it to one stream; null means the whole class.
+-- ---------------------------------------------------------------------------
+create or replace function public.class_students(
+  p_level  text,
+  p_class  text,
+  p_stream text default null
+)
+returns jsonb
+language sql
+stable
+set search_path = public
+as $fn$
+  select coalesce(jsonb_object_agg(x.stream_name, x.students), '{}'::jsonb)
+  from (
+    select st.name as stream_name,
+           coalesce(
+             jsonb_agg(to_jsonb(s) order by s.position, s.student_id)
+               filter (where s.id is not null),
+             '[]'::jsonb
+           ) as students
+    from public.streams st
+    join public.classes c on c.id = st.class_id
+    left join (
+      select id, stream_id, student_id, first_name, second_name, other_names, gender,
+             subjects, optional_subjects, blob_id, position
+      from public.students
+    ) s on s.stream_id = st.id
+    where c.level = p_level
+      and c.name  = p_class
+      and (p_stream is null or st.name = p_stream)
+    group by st.id, st.name
+  ) x;
+$fn$;
+
+-- ---------------------------------------------------------------------------
+-- STEP 3g: find a student by name or admission number, without sending the
+-- school to do it.
+--
+-- The header search used to run over the whole students array in the browser,
+-- which only worked because every tab held all 1,800 of them. Once a page can
+-- ask for a class instead, the search has nothing to search, so it moves here:
+-- ten matches and the class they are in, instead of 0.80 MB to find them in.
+--
+-- The result carries the class name and the admission number because that is
+-- what the search result navigates by - it opens student management on that
+-- student. `ilike` over a 1,800 row table is a scan, and the cheapest one in
+-- the database; it is not worth an index that would have to be maintained on
+-- every student write.
+-- ---------------------------------------------------------------------------
+create or replace function public.search_students(p_query text, p_limit integer default 10)
+returns jsonb
+language sql
+stable
+set search_path = public
+as $fn$
+  select coalesce(jsonb_agg(to_jsonb(m)), '[]'::jsonb)
+  from (
+    select s.student_id          as "studentID",
+           s.first_name           as "firstName",
+           s.second_name          as "secondName",
+           c.name                 as "className",
+           c.level                as "level",
+           st.name                as "streamName"
+    from public.students s
+    join public.streams st on st.id = s.stream_id
+    join public.classes c on c.id  = st.class_id
+    where coalesce(p_query, '') <> ''
+      and (s.first_name ilike '%' || p_query || '%'
+        or s.second_name ilike '%' || p_query || '%'
+        or s.student_id  ilike '%' || p_query || '%')
+    order by s.first_name, s.second_name, s.student_id
+    limit greatest(coalesce(p_limit, 10), 1)
+  ) m;
+$fn$;
+
 -- Server-side only, exactly as 005/006 lock down theirs. The application reaches
--- all four functions through the service-role key, which keeps its own grant.
+-- all seven functions through the service-role key, which keeps its own grant.
 revoke execute on function public.structure_snapshot()                            from public, anon, authenticated;
 revoke execute on function public.next_structure_revision()                       from public, anon, authenticated;
 revoke execute on function public.apply_structure_rows(jsonb, jsonb, bigint, boolean) from public, anon, authenticated;
 revoke execute on function public.rename_subject_scores(text, text, text)         from public, anon, authenticated;
+revoke execute on function public.school_revisions()                              from public, anon, authenticated;
+revoke execute on function public.class_students(text, text, text)                from public, anon, authenticated;
+revoke execute on function public.search_students(text, integer)                  from public, anon, authenticated;
 
 grant execute on function public.structure_snapshot()                            to service_role;
 grant execute on function public.next_structure_revision()                       to service_role;
 grant execute on function public.apply_structure_rows(jsonb, jsonb, bigint, boolean) to service_role;
 grant execute on function public.rename_subject_scores(text, text, text)         to service_role;
+grant execute on function public.school_revisions()                              to service_role;
+grant execute on function public.class_students(text, text, text)                to service_role;
+grant execute on function public.search_students(text, integer)                  to service_role;
 
 -- ---------------------------------------------------------------------------
 -- STEP 4: stamp the rows that already exist, and set the counter above the

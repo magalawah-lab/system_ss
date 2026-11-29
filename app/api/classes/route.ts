@@ -2,11 +2,17 @@ import { NextResponse } from 'next/server';
 import { serializeClassesWithRevision, upsertClasses } from '../../../server/supabase-db';
 import type { ClassItem } from '../../../app/context/SchoolDataContext';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     // `revision` rides along with the classes: it is the version of the school
     // the browser is now holding, and the POST below expects it back.
-    const payload = await serializeClassesWithRevision();
+    //
+    // `?students=none` is the scoped read a page opts into when it is showing one
+    // class and will ask for that class's students separately (GET /api/students).
+    // The classes come back marked `studentsLoaded: false`, which is what stops a
+    // later save from reading their empty lists as "every student was deleted".
+    const scoped = new URL(request.url).searchParams.get('students') === 'none';
+    const payload = await serializeClassesWithRevision({ includeStudents: !scoped });
     return NextResponse.json(payload);
   } catch (error) {
     console.error('Failed to serialize classes:', error);

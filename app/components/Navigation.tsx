@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {useAuth} from "../context/SupabaseAuthContext"
 // import { useAuth } from "../context/AuthContext";
-import { useSchoolData } from "../context/SchoolDataContext";
+import { API_URL, useSchoolData } from "../context/SchoolDataContext";
 import AcademicYearSelector from "./AcademicYearSelector";
 import LogoutButton from "./LogoutButton";
 
@@ -50,6 +50,7 @@ export default function Navigation() {
     firstName: string;
     secondName: string;
     className: string;
+    level: string;
     streamName: string;
   }>>([]);
   
@@ -69,38 +70,36 @@ export default function Navigation() {
   const effectiveClassName = currentClassName || (classes && classes.length > 0 ? classes[0].name : "");
 
   // Search Logic
-  useMemo(() => {
-    if (!searchQuery.trim()) {
+  //
+  // Answered by the server, and not by walking the classes this tab is holding.
+  // A page can now be read the school without its students - that is what the
+  // student page does to avoid downloading all 1800 of them - so a search over
+  // what is in memory would quietly find only the class on screen and report
+  // nobody else in the school as existing.
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query) {
       setSearchResults([]);
       return;
     }
-    
-    const query = searchQuery.toLowerCase();
-    const results: typeof searchResults = [];
-    
-    classes.forEach(cls => {
-      cls.streams.forEach(stream => {
-        stream.students.forEach(student => {
-          const matchesName = 
-            student.firstName.toLowerCase().includes(query) ||
-            student.secondName.toLowerCase().includes(query) ||
-            student.studentID.toLowerCase().includes(query);
-          
-          if (matchesName) {
-            results.push({
-              studentID: student.studentID,
-              firstName: student.firstName,
-              secondName: student.secondName,
-              className: cls.name,
-              streamName: stream.name
-            });
-          }
-        });
-      });
-    });
-    
-    setSearchResults(results.slice(0, 10));
-  }, [searchQuery, classes]);
+
+    // A keystroke is not a query: 250 ms is long enough for a word to be typed
+    // and short enough that the list still reads as though it is following.
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      fetch(`${API_URL}/students/search?q=${encodeURIComponent(query)}`)
+        .then((response) => (response.ok ? response.json() : []))
+        .then((results) => {
+          if (!cancelled) setSearchResults(Array.isArray(results) ? results : []);
+        })
+        .catch(() => { if (!cancelled) setSearchResults([]); });
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery]);
 
   const handleClassSwitch = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const newClassName = e.target.value;
@@ -234,7 +233,7 @@ export default function Navigation() {
                           key={idx}
                           className="search-result"
                           onClick={() => {
-                            router.push(`/student-management?class=${encodeURIComponent(result.className)}&search=${encodeURIComponent(result.studentID)}`);
+                            router.push(`/student-management?class=${encodeURIComponent(result.className)}&level=${encodeURIComponent(result.level)}&search=${encodeURIComponent(result.studentID)}`);
                             setSearchQuery("");
                             setSearchResults([]);
                           }}

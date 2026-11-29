@@ -13,7 +13,10 @@ function resolveApiUrl() {
   return `${configuredUrl}/api`;
 }
 
-const API_URL = resolveApiUrl();
+// Exported so anything that talks to the API resolves the base the same way,
+// rather than hard-coding `/api` in a second place and being wrong wherever the
+// app is served from a configured URL.
+export const API_URL = resolveApiUrl();
 
 async function fetcher<T>(url: string): Promise<T> {
   const response = await fetch(url);
@@ -168,6 +171,14 @@ export type ClassItem = {
   level: 'O' | 'A';
   streams: Stream[];
   assessments?: Assessment[];
+  // Set by a read that did not fetch this class's students (?students=none).
+  // Absent means the student lists are the whole list, which is what every
+  // other read and every copy the client builds itself means. It rides in the
+  // data rather than beside it on purpose: the buffer, the cache and the save
+  // body are all copies of this array, and a flag kept anywhere else would be
+  // the one thing they could disagree about. A save that disagrees deletes
+  // students it never read.
+  studentsLoaded?: boolean;
 };
 
 export interface Term {
@@ -332,12 +343,49 @@ function normalizeClasses(input: any): ClassItem[] {
         level: c.level === 'A' ? 'A' : 'O',
         streams,
         assessments,
+        // Carried, not dropped: this function rebuilds every class, and the mark
+        // is the only thing standing between a save built on a read that had no
+        // students and the deletion of the students it never saw.
+        studentsLoaded: c.studentsLoaded === false || c.studentsLoaded === true ? c.studentsLoaded : undefined,
       };
     });
   } catch (e) {
     return defaultClasses;
   }
 }
+
+// What a scoped read and the students fetched back for it are matched on. A
+// class name is only unique within a level, so the level is part of the key.
+function scopedClassKey(level: string, name: string): string {
+  return `${level}|${name}`;
+}
+
+// Put a class's students into a copy of the school that was read without them.
+//
+// A scoped read answers with every class empty and marked `studentsLoaded:
+// false`. When the page that asked for it has fetched its own class, this fills
+// that class in and drops the mark, which is the moment the class stops being "a
+// class whose students were never read" and becomes an ordinary class a save may
+// delete from. Every other class keeps both its mark and its empty list, so the
+// save guard still cannot delete a student it was never shown.
+function applyLoadedStudents(classes: ClassItem[], loaded: Map<string, Record<string, Student[]>>): ClassItem[] {
+  if (loaded.size === 0) return classes;
+  return classes.map((cls) => {
+    const byStream = loaded.get(scopedClassKey(cls.level, cls.name));
+    if (!byStream) return cls;
+    const next: ClassItem = {
+      ...cls,
+      streams: cls.streams.map((stream) => ({ ...stream, students: byStream[stream.name] ?? [] })),
+    };
+    delete next.studentsLoaded;
+    return next;
+  });
+}
+
+// How a page tells the provider to read the school without its students, and
+// which class it wants read back. Its own context rather than a member of the
+// data context: this is a question a page asks, not part of the school.
+const SchoolScopeContext = createContext<(request: { level: string; name: string } | null) => void>(() => {});
 
 type SchoolDataContextType = {
   classes: ClassItem[];
@@ -453,20 +501,88 @@ const EMPTY_TEACHERS: Teacher[] = [];
 // whether the copy being written is still the current one.
 type ClassesPayload = { revision: number; classes: ClassItem[] };
 
+// What /api/revision answers with: the two counters, and nothing else.
+//
+// They move independently - a structural save moves `structure`, a teacher,
+// catalog or academic-year save moves `blob` - so both have to be watched, and
+// they are watched separately because only `structure` can change the classes
+// array. `structure` is null until migration 008 has run.
+type RevisionsPayload = { structure: number | null; blob: number | null };
+
 export function SchoolDataProvider({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuth();
 
+  // Which class a page on screen wants its students back for, and whether a page
+  // has had the chance to ask yet.
+  //
+  // The read is held back for one tick so the answer is known before it is made.
+  // A page declares its scope from its own mount effect and React runs a child's
+  // effects before its parent's, so by the time the effect below runs the answer
+  // is in. Without the hold, the one page that exists to avoid the 1.44 MB read
+  // would issue it first and the scoped read would only be the second one.
+  const [scopedClass, setScopedClass] = useState<{ level: string; name: string } | null>(null);
+  const [scopeSettled, setScopeSettled] = useState(false);
+  useEffect(() => { setScopeSettled(true); }, []);
+
+  const declareScope = useCallback((request: { level: string; name: string } | null) => {
+    // A repeat of the same answer is dropped rather than stored. A page
+    // re-declares whenever its own state settles, and a fresh object for the
+    // same class would look like a change and cost another read of that class's
+    // students.
+    setScopedClass((previous) => {
+      if (!previous && !request) return previous;
+      if (previous && request && previous.level === request.level && previous.name === request.name) return previous;
+      return request;
+    });
+  }, []);
+
+  // The students a scoped read has fetched back, keyed by scopedClassKey(). A ref
+  // and not state because it is never drawn: it is applied to whatever copy of
+  // the school is current at the moment it is used, which is what stops it from
+  // being the stale copy on a later read.
+  const loadedStudents = useRef<Map<string, Record<string, Student[]>>>(new Map());
+  // Counts the student reads issued, so an answer to a class the page has since
+  // left cannot land after the answer for the class it is on now.
+  const studentsRead = useRef(0);
+
+  // The whole school, or the whole school with nobody in it. See
+  // useScopedStudents() for what asks for the second and why it is safe.
+  const classesKey = !scopeSettled
+    ? null
+    : scopedClass
+      ? `${API_URL}/classes?students=none`
+      : `${API_URL}/classes`;
+
   // Polling is tied to the session: a signed-out tab (including one closed by the
-  // idle timeout) stops calling the API instead of pulling the school blob forever.
-  const { data: classesData, error: classesError, isLoading: classesLoading } = useSWR<ClassesPayload>(
-    `${API_URL}/classes`,
+  // idle timeout) stops calling the API instead of pulling the school blob
+  // forever.
+  //
+  // Only the probe polls. The school itself is fetched on load and then only
+  // when the probe says something moved, because one read of it is ~1.4 MB:
+  // polling it every five minutes cost ~17 MB an hour per open tab, which is
+  // ~114 GB a month for 40 teachers against a 5 GB allowance. The probe is
+  // ~120 bytes and two primary-key lookups, so a minute is affordable.
+  const { data: revisions } = useSWR<RevisionsPayload>(
+    `${API_URL}/revision`,
     fetcher,
     {
       fallbackData: undefined,
-      // Every poll is a full read and download of the whole school blob, so
-      // each open tab costs real disk IO. Local edits are authoritative and
-      // saves are queue-serialized, so a 5 minute floor is plenty.
-      refreshInterval: isAuthenticated ? 300000 : 0,
+      refreshInterval: isAuthenticated ? 60000 : 0,
+      revalidateOnFocus: false,
+      dedupingInterval: 30000,
+      // A probe is worth ~nothing to the user: if it fails, the next real read
+      // will report the same problem far more clearly. Retrying it in a tight
+      // loop would only add traffic to a database that is evidently unwell.
+      shouldRetryOnError: false
+    }
+  );
+  const { data: classesData, error: classesError, isLoading: classesLoading } = useSWR<ClassesPayload>(
+    classesKey,
+    fetcher,
+    {
+      fallbackData: undefined,
+      // No timer. `revisions` above is what decides when this is re-read.
+      refreshInterval: 0,
       revalidateOnFocus: false,
       dedupingInterval: 10000
     }
@@ -475,7 +591,8 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     `${API_URL}/teachers`,
     fetcher, {
     fallbackData: EMPTY_TEACHERS,
-    refreshInterval: isAuthenticated ? 120000 : 0,
+    // No timer either: a teacher change moves the probe's `blob` counter.
+    refreshInterval: 0,
     revalidateOnFocus: false
   }
   );
@@ -483,7 +600,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     `${API_URL}/catalog`,
     fetcher, {
     fallbackData: defaultCatalog,
-    refreshInterval: isAuthenticated ? 300000 : 0,
+    refreshInterval: 0,
     revalidateOnFocus: false
   }
   );
@@ -517,6 +634,50 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
   });
 
   const hasUnsavedChanges = dirty.classes || dirty.scores || dirty.teachers || dirty.catalog;
+
+  // Read the page's own class's students, for a page that was read the school
+  // without them.
+  //
+  // It waits for the school itself, because the class has to exist in the read
+  // before its students mean anything, and it re-reads whenever the school is
+  // re-read (`classesData` changes identity), so a class whose students moved in
+  // another tab is picked up along with everything else. It is skipped while
+  // this tab has edits of its own in flight: replacing a class with the server's
+  // copy in the middle of an edit is how an edit gets lost, and the effect runs
+  // again the moment the tab is clean.
+  useEffect(() => {
+    if (!scopedClass || !classesData || isSaving || syncError || dirty.classes) return;
+
+    const key = scopedClassKey(scopedClass.level, scopedClass.name);
+    const generation = ++studentsRead.current;
+    let cancelled = false;
+
+    fetch(`${API_URL}/students?level=${encodeURIComponent(scopedClass.level)}&class=${encodeURIComponent(scopedClass.name)}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload) => {
+        if (cancelled || generation !== studentsRead.current) return;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+        // An empty answer is the one answer that is not believed. It means the
+        // class was not found rather than that it has nobody in it - a class with
+        // empty streams still names them - and accepting it would clear the mark
+        // on a class while wiping the students it does have, which is exactly the
+        // deletion the mark exists to prevent. Nothing is drawn differently
+        // either way: both leave the class showing empty.
+        if (Object.keys(payload).length === 0) return;
+
+        loadedStudents.current.set(key, payload as Record<string, Student[]>);
+        setClassesState((previous) => applyLoadedStudents(previous, loadedStudents.current));
+      })
+      .catch((error) => {
+        // Not reported and not fatal. The page still has the class, its streams
+        // and its assessments - it is showing one class empty, which is exactly
+        // what "these students were not read" looks like on screen and what the
+        // save guard makes of it. The next re-read tries again.
+        console.warn('Failed to read the scoped class students:', error);
+      });
+
+    return () => { cancelled = true; };
+  }, [scopedClass, classesData, isSaving, syncError, dirty.classes]);
 
   const [localSnapshotsLoaded, setLocalSnapshotsLoaded] = useState(false);
 
@@ -743,7 +904,12 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
 
   // API errors are recoverable in hybrid mode because local snapshots remain
   // available. Loading must finish before consumers run migrations or save.
-  const isHydrated = localSnapshotsLoaded && !classesLoading && !teachersLoading && !catalogLoading;
+  //
+  // `scopeSettled` is part of this and not decoration: while the classes read is
+  // held back for the tick described above there is no request in flight, so the
+  // three flags below would all read "finished" and consumers would run - and
+  // save - against nothing but a cached copy.
+  const isHydrated = localSnapshotsLoaded && scopeSettled && !classesLoading && !teachersLoading && !catalogLoading;
 
   const lastUpdate = useRef<Record<string, number>>({ classes: 0, teachers: 0, catalog: 0 });
   const lastSynced = useRef<Record<string, any>>({ classes: null, teachers: null, catalog: null });
@@ -763,6 +929,13 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
   // one request at a time, in order, so an older batch can never land after a
   // newer one and put a stale value back.
   const markSaveQueue = useRef(Promise.resolve());
+  // The counters this tab has already acted on, and whether the structure has
+  // moved since it last managed to re-read the school. Both are refs because
+  // neither is drawn: the probe's answer is only ever a reason to fetch
+  // something else, and rendering on it would re-render the whole tree once a
+  // minute to display nothing.
+  const seenRevisions = useRef<RevisionsPayload | null>(null);
+  const structureBehind = useRef(false);
 
   // Warn user if leaving while saving or with unsaved changes, plus best-effort beacon save
   useEffect(() => {
@@ -828,6 +1001,51 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [hasUnsavedChanges, dirty, classes, teachers, catalog, API_URL]);
 
+  // Ask the server what has changed, and fetch only that.
+  //
+  // This replaces the timers that used to sit on the three reads. A timer says
+  // "look again in five minutes" whether or not anything happened, and looking
+  // once costs ~1.4 MB; a counter says "something happened, look" and costs
+  // 120 bytes the rest of the time.
+  //
+  // The two counters are acted on separately and deliberately. `structure` is
+  // the only one that can change the classes array, so it is the only one that
+  // costs a re-read of the school; `blob` covers teachers, the catalog and the
+  // academic years, which are kilobytes, so a teacher rename does not drag the
+  // whole school down the wire.
+  //
+  // Note what is NOT watched: a mark. Marks are rows in public.scores and no
+  // counter moves when one is written, so another tab's marks arrive on the
+  // next load rather than within a minute. That is the price of not re-reading
+  // the school on a timer, and it is the cheap side of the trade: a re-read
+  // shipped every mark in the school to see the handful that were new.
+  useEffect(() => {
+    if (!isAuthenticated || !revisions) return;
+
+    const previous = seenRevisions.current;
+    seenRevisions.current = revisions;
+    // The first answer describes the load already under way, so it is recorded
+    // rather than acted on - otherwise every tab would fetch the school twice.
+    if (!previous) return;
+
+    if (previous.blob !== revisions.blob) {
+      mutate(`${API_URL}/teachers`);
+      mutate(`${API_URL}/catalog`);
+    }
+
+    if (previous.structure !== revisions.structure) structureBehind.current = true;
+
+    // Held back while this tab has work of its own that has not settled: the
+    // class-sync effect below would refuse the incoming copy anyway, and paying
+    // 1.4 MB for a download that is discarded helps nobody. It is not dropped -
+    // `structureBehind` keeps it owed, and this effect runs again (it depends on
+    // all four of these) the moment the tab is clean.
+    if (structureBehind.current && !isSaving && !syncError && !dirty.classes && !dirty.scores) {
+      structureBehind.current = false;
+      mutate(classesKey);
+    }
+  }, [revisions, isAuthenticated, isSaving, syncError, dirty.classes, dirty.scores, classesKey]);
+
   // Sync data from server
   useEffect(() => {
     if (!classesData) return;
@@ -870,7 +1088,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
           setDirty(d => ({ ...d, classes: false }));
           lastSynced.current.classes = classesData;
           classesRevision.current = classesData.revision;
-          const normalized = normalizeClasses(classesData.classes);
+          const normalized = normalizeClasses(applyLoadedStudents(classesData.classes, loadedStudents.current));
           setClassesState(normalized);
           localStorage.setItem("school:classes_cache", JSON.stringify(normalized));
           console.warn(
@@ -906,7 +1124,11 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     ) {
       lastSynced.current.classes = classesData;
       classesRevision.current = classesData.revision;
-      const normalized = normalizeClasses(classesData.classes);
+      // The merge is applied here and not left to the page's own copy of the
+      // fetch, because this is the one place the server's classes replace what
+      // is on screen. A scoped read has every class empty, so without it a
+      // re-read would blink the page's own class empty and then fill it again.
+      const normalized = normalizeClasses(applyLoadedStudents(classesData.classes, loadedStudents.current));
       setClassesState(normalized);
       localStorage.setItem("school:classes_cache", JSON.stringify(normalized));
     }
@@ -940,7 +1162,7 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
   }, [catalogData, isSaving, syncError, dirty.catalog]);
 
   // Helper to persist data to the server
-  const syncToServer = async (endpoint: string, data: any, mutateKey: string, category: 'classes' | 'teachers' | 'catalog') => {
+  const syncToServer = async (endpoint: string, data: any, mutateKey: string | null, category: 'classes' | 'teachers' | 'catalog') => {
     const syncId = `${category}-${Date.now()}`;
     pendingSyncs.current.add(syncId);
     setIsSaving(true);
@@ -1006,7 +1228,11 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
       // Seed the SWR cache with the payload we just persisted instead of
       // revalidating. A revalidate issues another full-blob read and download
       // of data we already have, doubling the cost of every save.
-      await mutate(mutateKey, cached, { revalidate: false });
+      //
+      // Skipped when there is no key yet: the classes read is held for a tick
+      // while a page declares its scope, and there is nothing cached to seed
+      // before it is made.
+      if (mutateKey) await mutate(mutateKey, cached, { revalidate: false });
       setSyncError(null);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -1030,9 +1256,13 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
   const persistClassesImmediately = useCallback((nextClasses: ClassItem[]) => {
     classSaveQueue.current = classSaveQueue.current
       .catch(() => undefined)
-      .then(() => syncToServer('/classes', nextClasses, `${API_URL}/classes`, 'classes'));
+      // `classesKey` and not `${API_URL}/classes`: the read in flight is the one
+      // this tab is holding, and seeding the other key would leave the copy on
+      // screen - the scoped one - as the server's answer, so the next comparison
+      // would read this save as somebody else's change.
+      .then(() => syncToServer('/classes', nextClasses, classesKey, 'classes'));
     return classSaveQueue.current;
-  }, [syncToServer]);
+  }, [syncToServer, classesKey]);
 
   const queueMark = useCallback((mark: QueuedMark) => {
     markQueue.current.set(markKey(mark), mark);
@@ -2172,13 +2402,43 @@ export function SchoolDataProvider({ children }: { children: React.ReactNode }) 
     setCurrentTermId,
   ]);
 
-  return <SchoolDataContext.Provider value={value}>{children}</SchoolDataContext.Provider>;
+  return (
+    <SchoolDataContext.Provider value={value}>
+      <SchoolScopeContext.Provider value={declareScope}>{children}</SchoolScopeContext.Provider>
+    </SchoolDataContext.Provider>
+  );
 }
 
 export function useSchoolData() {
   const ctx = useContext(SchoolDataContext);
   if (!ctx) throw new Error('useSchoolData must be used within a SchoolDataProvider');
   return ctx;
+}
+
+// A page asks to be read the school without its students, and names the one
+// class it wants read back.
+//
+// It exists because the school is read as a whole and a page edits one class: a
+// class is ~27 KB of students out of ~1.44 MB, so a page that only ever shows
+// one of them pays for all 1800 otherwise. The provider answers with a read that
+// has every class empty and marked `studentsLoaded: false`, and fetches the
+// named class separately; see applyLoadedStudents() for how the two are put
+// together and the delete guard in the server's write planner for why the mark
+// matters.
+//
+// Pass null for either argument while the page does not know its class yet: a
+// page that cannot name a class is read the whole school, which is what it would
+// have got anyway.
+export function useScopedStudents(level?: string | null, className?: string | null) {
+  const declare = useContext(SchoolScopeContext);
+
+  useEffect(() => {
+    declare(level && className ? { level, name: className } : null);
+    // Declared again on the way out. The provider outlives the page, so without
+    // this the next page would inherit a school read without students and be
+    // looking at classes it cannot see anybody in.
+    return () => declare(null);
+  }, [declare, level, className]);
 }
 
 export function useIsClassTeacher(classIndex: number, streamName?: string) {
